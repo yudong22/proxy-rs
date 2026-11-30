@@ -1,13 +1,26 @@
 /* ── Bottom footer & modern input box (referenced design) ──────── */
 
+/* The footer is the transcript's *rival* for height: it is `flex-shrink: 0`, so
+   every pixel it declares comes straight out of `#session-timeline-scroll`.
+   Each value below is trimmed to the smallest one that still reads as a card
+   with breathing room, and the sum of the four trims (-6 -4 -2 -4 = -16px) is
+   the transcript's gain. `ui/tools/smoke/scenarios-composer.mjs` pins the
+   resulting footer height, so this budget cannot drift back unnoticed.
+   What is deliberately NOT trimmed is `.sess-input-field`'s `min-height: 28px`:
+   13px × 1.5 = 19.5px of line box + 2+6 padding = 27.5px, so 28 is already the
+   floor — squeezing it further clips the first/last text line instead of saving
+   space. */
 .sess-footer {
   flex-shrink: 0;
-  padding: 10px 18px 12px;
+  /* 10/12 -> 8/8: the border-top already separates the footer from the
+     timeline, and the input card's own 18px radius carries the visual inset. */
+  padding: 8px 18px 8px;
   border-top: 1px solid var(--border);
   background: var(--bg);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  /* 8 -> 6: still a visible gap between the card and the status line. */
+  gap: 6px;
 }
 
 .sess-input-card {
@@ -17,7 +30,9 @@
   border: 1px solid var(--border);
   border-radius: 18px;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
-  padding: 10px 14px 8px;
+  /* 10/8 -> 8/6 (see `.sess-footer`): the toolbar row below the field keeps its
+     own 4px top padding, so the card still reads as a two-row box. */
+  padding: 8px 14px 6px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -164,7 +179,11 @@
   font-size: 11px;
   color: var(--muted);
   cursor: pointer;
-  padding: 2px 8px;
+  /* 2px 8px -> 0 8px: the status line is 20.5px tall from its 11px text alone,
+     so its vertical padding was pure dead air inside an already-short footer.
+     The 8px sides stay — without them the text would touch the card's edge when
+     the bar is hovered (it has a colour change, so it is clickable). */
+  padding: 0 8px;
   user-select: none;
   transition: color 0.15s ease;
 }

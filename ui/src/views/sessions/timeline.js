@@ -315,6 +315,192 @@ export function renderDetail(detail, { source = 'claude' } = {}) {
   $('#session-pane')?.removeAttribute('hidden');
 }
 
+// ── 本次对话的气泡（3.5.7） ─────────────────────────────────────────────────
+//
+// The transcript above is read-only history, parsed from a file. The bubbles
+// below are this page's own conversation: what the user just typed, and the reply
+// streaming back. They live in one container appended to `#session-timeline`, and
+// they are *not* `.sess-turn` — that class means "a line of the archived
+// transcript", and a bubble that wore it would be counted as history by anything
+// that counts turns (including the smoke harness).
+//
+// Why a separate container instead of a `Map` of nodes: the timeline is replaced
+// wholesale on every repaint (`renderTimelineBody`, `renderDetailMessage`), so the
+// only way a bubble survives is to be rebuilt by the caller from
+// `chatHistoryFor()` — which is why nothing here caches a node.
+
+/** The tail container's class (not an id: an id here would be a static id no
+ *  load-time DOM contains, which the `check:ui` runtime check reports). */
+const CHAT_TAIL_CLASS = 'sess-chat-tail';
+
+/** The tail container inside `#session-timeline`, created on first use. */
+function chatTail() {
+  const host = $('#session-timeline');
+  if (!host) return null;
+  let tail = host.querySelector(`.${CHAT_TAIL_CLASS}`);
+  if (!tail) {
+    tail = document.createElement('div');
+    tail.className = CHAT_TAIL_CLASS;
+    host.appendChild(tail);
+  }
+  // Always last: `renderTimelineBody` prepends older pages with `afterbegin`, and
+  // a tail that drifted above them would read as "the conversation happened
+  // first". Re-appending a node that is already last is a no-op.
+  if (tail !== host.lastElementChild) host.appendChild(tail);
+  return tail;
+}
+
+/**
+ * Append one bubble and return the two elements the caller updates as the reply
+ * grows: the bubble itself and the text span inside it.
+ *
+ * The text is written via `textContent`, never `innerHTML`, for two reasons that
+ * both matter here: it is model output (escaping is not optional), and it is
+ * rewritten on every `delta` — reparsing markup per token would be the one place
+ * this pane could get slow.
+ *
+ * @param {'user'|'assistant'} role
+ * @param {string} text
+ * @param {{pending?: boolean}} [opts]
+ * @returns {{bubble: HTMLElement, text: HTMLElement, meta: HTMLElement}|null}
+ */
+export function appendChatBubble(role, text, { pending = false } = {}) {
+  const tail = chatTail();
+  if (!tail) return null;
+  const bubble = document.createElement('div');
+  bubble.className = `sess-chat-bubble sess-chat-${role === 'user' ? 'user' : 'assistant'}${pending ? ' is-pending' : ''}`;
+  const body = document.createElement('div');
+  body.className = 'sess-chat-text';
+  body.textContent = text ?? '';
+  bubble.appendChild(body);
+  // A second line for "what produced this" — model and token counts on the
+  // assistant side. Empty and hidden until a `line` frame fills it: guessing a
+  // model name before the backend names one is how a UI starts lying.
+  const meta = document.createElement('div');
+  meta.className = 'sess-chat-meta';
+  meta.hidden = true;
+  bubble.appendChild(meta);
+  tail.appendChild(bubble);
+  return { bubble, text: body, meta };
+}
+
+/**
+ * Rewrite the "已显示 N 条" label so it also accounts for this page's own
+ * conversation.
+ *
+ * The label is `renderTimelineBody`'s (it counts archived entries and exists only
+ * while older pages remain), so this appends to whatever is there rather than
+ * owning it. The suffix is stripped and recomputed on every call — a running total
+ * kept in a variable would drift the moment the label was rewritten underneath it,
+ * and a count that disagrees with what is on screen is worse than no count.
+ *
+ * Only bubbles that became a `line` frame are counted: a bubble that failed, or one
+ * the user stopped, is a thing that happened on screen but is not a message, and
+ * inflating "本次对话 N 条" with it would overstate what was stored.
+ */
+function updateChatCount() {
+  const tail = $('#session-timeline')?.querySelector(`.${CHAT_TAIL_CLASS}`);
+  const n = tail ? tail.querySelectorAll('[data-final="1"]').length : 0;
+  // The two labels the timeline can be showing: the paging count ("已显示 20 / 40
+  // 条", only while older pages remain) and the start-of-session hint. Whichever is
+  // visible has to agree with what is on screen, so both are rewritten.
+  for (const id of ['#session-timeline-count', '#session-top-hint span']) {
+    const el = $(id);
+    if (!el) continue;
+    const base = el.textContent.replace(/\s*·\s*本次对话 \d+ 条$/, '');
+    el.textContent = n ? `${base} · 本次对话 ${n} 条` : base;
+  }
+}
+
+/** Mark a bubble as a finalized message, so the count above can include it. */
+export function markChatBubbleFinal(handle) {
+  if (!handle?.bubble) return;
+  handle.bubble.dataset.final = '1';
+  updateChatCount();
+}
+
+/** Replace a bubble's text. The one place a bubble's content is overwritten. */
+export function setChatBubbleText(handle, text) {
+  if (!handle?.text) return;
+  handle.text.textContent = text ?? '';
+}
+
+/** Drop the `is-pending` marker once the reply is final (or failed). */
+export function setChatBubblePending(handle, pending) {
+  if (!handle?.bubble) return;
+  handle.bubble.classList.toggle('is-pending', Boolean(pending));
+}
+
+/**
+ * Turn a bubble into an error explanation (§4.1: a failure of *this message*
+ * belongs in the conversation, not in a toast that scrolls away before the user
+ * reads it).
+ *
+ * The message is the backend's own words when it gave any — rephrasing "会话不存在"
+ * into "发送失败" would throw away the only actionable part.
+ */
+export function setChatBubbleError(handle, message) {
+  if (!handle?.bubble) return;
+  handle.bubble.classList.remove('is-pending');
+  handle.bubble.classList.add('is-error');
+  setChatBubbleText(handle, message);
+}
+
+/** The one-line footer under an assistant bubble: model, then token counts. */
+export function setChatBubbleMeta(handle, { model, input, output } = {}) {
+  if (!handle?.meta) return;
+  const bits = [];
+  if (model) bits.push(model);
+  if (Number(input) || Number(output)) bits.push(`↓${formatTokens(input)} ↑${formatTokens(output)}`);
+  handle.meta.textContent = bits.join(' · ');
+  handle.meta.hidden = bits.length === 0;
+}
+
+/** Remove every bubble (a different session was selected). */
+export function clearChatTail() {
+  const tail = $('#session-timeline')?.querySelector(`.${CHAT_TAIL_CLASS}`);
+  if (tail) tail.replaceChildren();
+  updateChatCount();
+}
+
+/**
+ * Rebuild the tail from the messages this page has received for the session now
+ * open (§4.3). Called after every timeline repaint, because the repaint destroyed
+ * the bubbles.
+ *
+ * `countSuffix` is added to the "已显示 N 条" label: that label counts archived
+ * entries, and a conversation that is visibly longer than the count would read as
+ * a bug. It is appended once per paint — `renderTimelineBody` rewrites the label
+ * from scratch each time, so the guard below is only about being called twice for
+ * one paint.
+ */
+export function renderChatTail(entries) {
+  const tail = chatTail();
+  if (!tail) return;
+  tail.replaceChildren();
+  const list = Array.isArray(entries) ? entries : [];
+  for (const entry of list) {
+    const role = entry?.role === 'user' ? 'user' : 'assistant';
+    const handle = appendChatBubble(role, entry?.text || '');
+    if (!handle) continue;
+    const tokens = entry?.tokens || {};
+    if (role === 'assistant') setChatBubbleMeta(handle, { model: entry?.model, input: tokens.input, output: tokens.output });
+    markChatBubbleFinal(handle);
+  }
+  updateChatCount();
+}
+
+/** Keep the newest bubble in view. Called when a bubble is added or a stream
+ *  starts, never on every `delta`: an unconditional scroll per token would fight
+ *  the reader who scrolled up to re-read something. */
+export function scrollTimelineToBottom() {
+  const scrollHost = $('#session-timeline-scroll');
+  if (!scrollHost) return;
+  requestAnimationFrame(() => {
+    scrollHost.scrollTop = scrollHost.scrollHeight;
+  });
+}
+
 /** Explain why nothing could be shown, in place of a blank pane. */
 export function renderDetailMessage(message) {
   const head = $('#session-detail-head');

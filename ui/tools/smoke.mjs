@@ -69,6 +69,8 @@ import { checkBootstrapPage } from './smoke/scenarios-bootstrap.mjs';
 import { checkEveryPaneRenders } from './smoke/scenarios-pages.mjs';
 import { checkClaudePermissionMode, checkClassifierSwitchPlacement } from './smoke/scenarios-claude-permission.mjs';
 import { checkSessionsGrouping, checkSessionsPersistence } from './smoke/scenarios-session-groups.mjs';
+import { checkComposerLayout } from './smoke/scenarios-composer.mjs';
+import { checkChatSend, checkSseParsing } from './smoke/scenarios-session-chat.mjs';
 import { checkEmptyStates, checkEmptySessionList } from './smoke/scenarios-states.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -77,8 +79,12 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 // build can drop a module, reorder the cascade, or rewrite the entry tag while
 // the source tree stays green.
 const UI = path.resolve(REPO, process.env.UI_DIR || 'ui');
-const PORT = 4197;
-const DEBUG = 9357;
+// Overridable so two runs can coexist — notably an agent and a human, or two
+// agents, which otherwise fight over one fixed port: the loser dies with
+// `EADDRINUSE` before a single assertion runs, and the failure looks like "the
+// suite is broken" rather than "another run has the port".
+const PORT = Number(process.env.SMOKE_PORT || 4197);
+const DEBUG = Number(process.env.SMOKE_DEBUG_PORT || 9357);
 
 /**
  * The Chrome binary, by platform.
@@ -147,7 +153,7 @@ const getJson = (url) => new Promise((resolve, reject) => {
 await new Promise((r) => server.listen(PORT, '127.0.0.1', r));
 const chrome = spawn(CHROME, [
   '--headless=new', `--remote-debugging-port=${DEBUG}`,
-  `--user-data-dir=${path.join(os.tmpdir(), 'proxy-rs-ui-smoke')}`,
+  `--user-data-dir=${path.join(os.tmpdir(), `proxy-rs-ui-smoke-${PORT}`)}`,
   '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank',
 ], { stdio: 'ignore' });
 
@@ -222,6 +228,13 @@ try {
   // The bridge must exist before any module evaluates so the real boot path runs.
   await send('Page.addScriptToEvaluateOnNewDocument', { source: `
     window.__CALLS__ = [];
+    // NOTE: this array is cleared per scenario, and the "mock commands
+    // exercised" summary samples it at one moment -- so that total depends on
+    // how much of the previous 10 s poll window happened to elapse (main.js's
+    // setInterval(refreshSessionMetrics, 10000)). It can read one lower on a
+    // faster run; no assertion depends on it. Deliberately not "fixed" by
+    // accumulating: a navigation installs a fresh document, so a cumulative
+    // tally measured MORE commands (15), not fewer.
     window.__INVOKE_ARGS__ = {};
     window.__MOCKDATA__ = ${JSON.stringify(MOCK)};
     // The dashboard reads the listener's /api/* paths; point them at this
@@ -317,6 +330,20 @@ try {
   const pageCtx = { send, check, origin: `http://127.0.0.1:${PORT}` };
   await scenario('sessions grouping', () => checkSessionsGrouping(pageCtx));
   await scenario('sessions persistence', () => checkSessionsPersistence(pageCtx));
+  // Measures the footer/timeline height budget. Runs after the sessions
+  // scenarios so it inherits a session that is already open (it needs the pane
+  // rendered to measure anything), and before `hash routing` because it sets a
+  // viewport override — it restores it in its own `finally`, but keeping it
+  // ahead of the route assertions means a failure here cannot cascade into a
+  // second, misleading failure there.
+  await scenario('composer layout', () => checkComposerLayout(pageCtx));
+  // The SSE parser is a pure function, so it runs before anything touches the
+  // browser: when the frame format breaks, this is the assertion that says so
+  // instead of a downstream "no bubble appeared".
+  await scenario('sse parsing', () => checkSseParsing(ctx));
+  // Drives a real navigation (it swaps `window.fetch` for one URL), so it gets
+  // the page-replacing context and runs after the composer measurements.
+  await scenario('session chat', () => checkChatSend(pageCtx));
   await scenario('hash routing', () => checkHashRouting(ctx));
   await scenario('return to overview', () => returnToOverview(ctx));
 

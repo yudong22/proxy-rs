@@ -195,6 +195,36 @@ npm run build:ui && npm run check:dist && npm run smoke:dist   # 针对真正发
 - **退化路径**：响应里**没有** `groups` 字段时按扁平列表渲染（3.5.5 的样子）。mock、旧后端、
   以及滚动升级瞬间浏览器里缓存的旧 JS 都会走到这里，白屏是最差的表现。
 
+## 五之四、会话页的输入框：真发送 + 流式（3.5.7）
+
+底部输入框不再是搜索框。回车 = **发送**，Shift+Enter = 换行，`Ctrl/⌘+F` = 在当前对话里搜索
+（原来的回车行为整体迁到这里，能力没有消失）。
+
+| 事实 | 位置 | 为什么这样 |
+|---|---|---|
+| `keydown` 必须判 `e.isComposing` | `views/sessions/index.js` | 中文输入法**选候选词那一下**也是 Enter。少了它，用户还没提交就被发出一条只有拼音的消息——这是 3.5.7 修掉的真 bug |
+| 传输入不走 `invoke()` | `views/sessions/chat.js` | `invoke` 是一问一答的；SSE 要读 `response.body` 流，所以直接 `fetch`。也**不能**用 `EventSource`：它只能 GET，发不了 body |
+| 传输用 **POST + fetch stream**，不是轮询 | 同上 | 「逐字流出」本身就是一条长连接；轮询会把它退化成「分段」 |
+| 气泡用 `textContent` 写，从不用 `innerHTML` | `views/sessions/timeline.js` | 那是模型输出。且每个 `delta` 都要重写，`innerHTML` 会逐 token 重解析标记——这是这一页唯一可能变慢的地方 |
+| `.sess-chat-*` 不是 `.sess-turn` | 同上 | `.sess-turn` 的语义是「档案里的一行转写」，任何数 turn 的东西（含 smoke）都会把它算进历史 |
+| `line` 帧覆盖 `delta` 拼出来的文本 | `views/sessions/index.js` | 这样「屏幕上看到的」与「落库的那一行」按构造是同一份，不是两份碰巧相等 |
+| 消息存在 `chat.js` 的模块级 `Map`，键是 `(source, id)` | `views/sessions/chat.js` | id 只在一个来源内唯一。**只存内存**，不写 localStorage、不落库：刷新即失是有意为之 |
+| `ensureReply()` 用 `isConnected` 重建气泡 | `views/sessions/index.js` | 重绘会把气泡从 DOM 上摘掉。不重建的话，回复会继续写进一个没人看得见的节点，在句子中间凭空消失 |
+| 失败进**气泡**，不弹 toast | `views/sessions/index.js` | 错误属于这一条消息。只有环境级的失败（409 已有在途、网络层失败）才 toast |
+
+新增 class（样式在 `style/view-sessions-transcript.css`）：`.sess-chat-tail` /
+`.sess-chat-bubble` / `.sess-chat-user` / `.sess-chat-assistant` / `.sess-chat-text` /
+`.sess-chat-meta` / `.is-pending` / `.is-error`。气泡的排版刻意与既有 `.sess-prompt` /
+`.sess-prose` 同度量（12px、`radius-md`、1.55 行高）——它属于同一段对话，不是一个外挂的聊天组件。
+
+**输入区高度是一个被钉住的预算**：`#session-footer` 从 132px 降到 **116px**（footer 的
+padding/gap 与 status bar 各让出几像素），并回收了 `#tab-sessions` 下方 16px 死白，1600×900 下
+对话区从 531px 长到 **563px**。`#tab-sessions.tab-content--fill { padding-bottom: 0 }` 用的是
+**id 窄选择器**：`.tab-content` 是四个面板共用的基类，日志页需要那 16px。
+`ui/tools/smoke/scenarios-composer.mjs` 把 footer 的高度、时间线的下限、以及
+`.sess-input-field` 的 `min-height: 28px` 都断言住了——最后一条是护栏：把输入框压到装不下一行
+文字，是"让对话区变大"最省事也最错的做法。
+
 ## 六、本地调试页面（连真实后端，不编译 Rust）
 
 改 UI（布局、CSS、会话页）时不必每次起 Tauri 窗口。

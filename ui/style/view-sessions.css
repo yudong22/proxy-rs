@@ -7,6 +7,24 @@
   gap: 0;
 }
 
+/* 会话页回收底部 16px 死白。
+   `#tab-sessions` 的 `.tab-content` 基线给了 16px 四周内边距，而这一页的内容
+   （`.logs-panel` 卡片）自己带着 14px 内边距 + 1px 边框，两者叠加后在时间线
+   下方留出 31px 完全空白的带子 —— 用户看到的是一条空槽，不是留白节奏。
+
+   为什么用 id 窄选择器而不是改 `.tab-content` 基类：`#tab-logs` 共享同一个
+   基类，它的底部内边距是表头与日志卡片之间的真实间距，改基类会连带把日志页
+   压扁（那属于另一个页面的事，不该由会话页的重排顺手改掉）。加上
+   `.tab-content--fill` 是第二重保险：这条规则只对"自己管理滚动、铺满 tab"的
+   面板生效，将来别的 tab 若复用 `.tab-content` 也不会被误伤。
+
+   只归零 bottom：上/左/右的 16px 仍是卡片与 tab 栏、窗口边缘之间的正常留白
+   （保留它，卡片才和概览页的卡片对齐）。剩下 `.logs-panel` 自己的 14px + 1px
+   边框不动，那是日志页共用规则。 */
+#tab-sessions.tab-content--fill {
+  padding-bottom: 0;
+}
+
 .sess-split {
   display: grid;
   grid-template-columns: 260px 1fr;

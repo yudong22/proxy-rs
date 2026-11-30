@@ -109,6 +109,14 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router<()> {
         .route("/admin/api/session-metrics", get(session_metrics))
         // The 3.5.6 paths: same handlers as below, with the source as a segment.
         .route("/admin/api/sessions", get(sessions_list))
+        // 会话页输入框的「发送」：一条 SSE 长连接。3.5.7 新增。
+        //
+        // A *static* segment beside the `:id` route below. That is safe rather
+        // than ambiguous: this one is POST-only while `/sessions/:id` is
+        // GET-only, and matchit gives a static segment priority over a
+        // parameter anyway. Stated here because "does `chat` shadow a session
+        // id?" is the first question anyone reading the table will have.
+        .route("/admin/api/sessions/chat", post(sessions_chat))
         .route("/admin/api/sessions/:id", get(session_detail_default))
         .route(
             "/admin/api/sessions/:source/:id",

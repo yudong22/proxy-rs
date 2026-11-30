@@ -215,3 +215,78 @@
     border-right: none;
   }
 }
+
+/* ── This page's own conversation (3.5.7) ────────────────────────────────── */
+
+/* The tail container holds the messages *this page* sent and received, below the
+   archived transcript above it. It is one element, not a class on each bubble,
+   so a repaint can find and clear it in one step (`clearChatTail`). */
+.sess-chat-tail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* A rule across the seam is what makes "below this line is today, above it is
+     the archive" readable without a label. */
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+
+/* One message. Deliberately the same metrics as `.sess-prompt` / `.sess-prose`
+   (12px, radius-md, 1.55 line height) so a message you just sent sits beside the
+   archived ones at the same weight — it is the same conversation, not a chat
+   widget bolted on. */
+.sess-chat-bubble {
+  max-width: 90%;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  line-height: 1.55;
+  /* `pre-wrap` because the composer is a textarea with Shift+Enter: a newline the
+     user typed is content, and collapsing it would silently edit their message. */
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* User messages sit on the right: the one cue that separates "what I said" from
+   "what came back" without a speaker label on either. */
+.sess-chat-user {
+  align-self: flex-end;
+  background: var(--accent-tint);
+  color: var(--text);
+}
+
+.sess-chat-assistant {
+  align-self: flex-start;
+  /* Inline, like assistant prose in the archive — bordered bubbles on both sides
+     make a conversation read as two columns rather than one thread. */
+  background: var(--surface2);
+}
+
+/* Streaming. A soft pulse (not a spinner) says "text is still arriving" while
+   leaving the text fully legible — a spinner would push the text around on every
+   frame, which is the one thing a streaming reply must not do. */
+.sess-chat-bubble.is-pending {
+  animation: sess-chat-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes sess-chat-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
+
+/* A failure is the message's own, so it is coloured where the message is rather
+   than reported somewhere else the user has to look for. */
+.sess-chat-bubble.is-error {
+  background: var(--error-tint, var(--surface2));
+  color: var(--error, var(--text));
+}
+
+/* "model · ↓in ↑out", only after the `line` frame has named them. Hidden until
+   then (the element starts `hidden`) so a bubble never guesses a model. */
+.sess-chat-meta {
+  margin-top: 3px;
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}

@@ -204,3 +204,102 @@ pub(crate) async fn logs_clear(Extension(state): Extension<Arc<AdminState>>) -> 
 pub(crate) async fn scheduler_snapshot() -> Json<Value> {
     Json(crate::scheduler::snapshot())
 }
+
+// ── 会话页的输入框：发一条消息，流式取回 ──────────────────────────────
+
+/// `POST /admin/api/sessions/chat` 的请求体。
+///
+/// `source` 缺省 = 默认来源，与 `sessions_detail` 同规则：3.5.5 的调用方与
+/// 一个裸 `#sessions/<uuid>` 地址都意味着「那个唯一的来源」。
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChatBody {
+    source: Option<String>,
+    id: String,
+    text: String,
+    model: Option<String>,
+}
+
+/// 发一条消息，把回复以 SSE 流式送回。
+///
+/// ## 为什么这条路由在 admin 侧而不是 `/v1/messages`
+///
+/// `/v1/*` 是数据面：它有自己的入站访问密钥门禁（`client_auth::guard`），而
+/// 控制台页面**没有**那把钥匙，也不该为了一个按钮去伪造一个客户端身份。这条
+/// 路由站在 admin 的会话 cookie 后面，与页面本身同一个信任域——它因此可以复用
+/// 主转发路径而不必再引入一套认证。
+///
+/// ## 校验顺序是安全边界
+///
+/// `source` 查注册表 → `id` 过**该来源自己的**校验器 → `text` / `model` 的形状
+/// 检查 → 才允许碰文件与网络。每一步都在拼任何路径之前完成，所以没有任何输入
+/// 能让 `..` 走到注册表外面去。这与 `sessions_detail` 的规则是同一条，不是巧合。
+pub(crate) async fn sessions_chat(
+    Extension(state): Extension<Arc<AdminState>>,
+    Json(body): Json<ChatBody>,
+) -> Result<Response, ApiError> {
+    // 1. 来源：未知 slug 是客户端错误（消息以「无效的」开头 → 404）。
+    let src = match body.source.as_deref() {
+        None => crate::sessions::default_source(),
+        Some(slug) => crate::sessions::by_slug(slug).map_err(not_found_or_internal)?,
+    };
+    // 2. id：由来源自己判定，**在**任何路径拼接之前。
+    if !src.is_valid_id(&body.id) {
+        return Err(ApiError::not_found(format!("无效的会话 id: {}", body.id)));
+    }
+    // 3. 消息与模型名的形状。
+    let model = crate::sessions::chat::validate(&body.text, body.model.as_deref())
+        .map_err(|e| ApiError::invalid(format!("{e}")))?;
+
+    // 4. 配置在这里现读，而不是从 `AdminState` 里取。
+    //
+    // `AdminState` 刻意**不含** `Config`（`admin_state.rs` 的模块文档写明：
+    // admin 面板不转发任何东西）。而桌面版保存设置后会重建监听器，所以从磁盘
+    // 读到的就是当前生效的那份配置——这与 `restart_service` 的存在理由是同一
+    // 个事实，不是巧合。读失败意味着设置文件坏了，那是 500 而不是 400。
+    let settings = crate::settings::GuiSettings::load();
+    let config = std::sync::Arc::new(
+        crate::config::Config::from_settings(&settings)
+            .map_err(|e| ApiError::internal(format!("读取代理配置失败: {e}")))?,
+    );
+
+    let req = crate::sessions::chat::ChatRequest {
+        config,
+        client: state.client.clone(),
+        gui_logs: state.logs.clone(),
+        stats: state.stats.clone(),
+        pool: state.pool.clone(),
+        source: body
+            .source
+            .clone()
+            .unwrap_or_else(|| src.slug().to_string()),
+        id: body.id.clone(),
+        text: body.text.clone(),
+        model,
+    };
+
+    // 5. 事件流 → 字节流。`ChatEvent::frame()` 已经保证一帧是一条 `event:` +
+    //    一条 `data:`，所以这里只负责把字符串搬成 bytes。
+    let events = crate::sessions::chat::chat_events(req, src);
+    let sse = futures::StreamExt::map(events, |event| {
+        Ok::<_, std::io::Error>(axum::body::Bytes::from(event.frame()))
+    });
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/event-stream"),
+    );
+    // 两个响应头缺一不可：没有 `no-cache`，代理或浏览器可能把这条流缓存起来；
+    // 没有 `X-Accel-Buffering: no`，nginx 会攒够一个 buffer 才转发，「逐字流出」
+    // 就变成了「几秒后一次出现」——而本功能的存在理由就是逐字。
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+
+    Ok((headers, axum::body::Body::from_stream(sse)).into_response())
+}

@@ -2495,3 +2495,128 @@ async fn get_claude_config_reports_the_permission_mode() {
     assert_eq!(body["result"]["skip_dangerous_prompt"], true);
     assert_eq!(body["result"]["env"]["ANTHROPIC_MODEL"], "m");
 }
+
+// ── 会话页输入框的「发送」：门禁与前置校验 ────────────────────────────
+//
+// 这些测试全部命中**校验之前**就返回的路径，所以不需要一个真实上游：它们要
+// 证明的正是「坏输入到不了网络，也到不了文件系统」。真实转发的那一半由
+// `src/sessions/chat.rs` 的 23 条单测覆盖（帧解析、行格式、并发锁）。
+
+/// 一条带 cookie 的 POST，body 已序列化，返回原始 body（SSE 或错误 JSON）。
+async fn post_chat(app: axum::Router, cookie: Option<&str>, body: Value) -> (StatusCode, String) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/admin/api/sessions/chat")
+        .header("content-type", "application/json");
+    if let Some(c) = cookie {
+        builder = builder.header("cookie", c);
+    }
+    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let resp = app.oneshot(req).await.expect("router responds");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// 没有会话 cookie 时，这条会流式烧 token 的路由必须先被挡住。
+#[tokio::test]
+async fn the_chat_route_requires_a_console_session() {
+    let _iso = isolate("chat-no-session", Some("tok")).await;
+    let (status, _) = post_chat(
+        console_router(),
+        None,
+        json!({ "id": "11111111-2222-4333-8444-555555555555", "text": "hi" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the gate must run first");
+}
+
+/// 四个「坏输入」各返回它该有的状态码，且**都不碰网络**。
+#[tokio::test]
+async fn the_chat_route_refuses_bad_input_before_it_reaches_the_network() {
+    let _iso = isolate("chat-bad-input", Some("tok")).await;
+    let app = console_router();
+    let cookie = login_cookie_via(app.clone(), "tok").await;
+
+    // 1. 空消息 → 400（`ApiError::invalid` 是 422，见下面第 5 条说明）。
+    let (status, body) = post_chat(
+        app.clone(),
+        Some(&cookie),
+        json!({ "id": "11111111-2222-4333-8444-555555555555", "text": "   " }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("消息不能为空"), "{body}");
+
+    // 2. 未知来源 → 404（`无效的` 前缀是 observe.rs 的契约）。
+    let (status, body) = post_chat(
+        app.clone(),
+        Some(&cookie),
+        json!({ "source": "nope", "id": "11111111-2222-4333-8444-555555555555", "text": "hi" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("无效的会话来源"), "{body}");
+
+    // 3. 路径穿越的 id → 404，且**没有**任何文件被读到（id 在校验阶段被拒）。
+    let (status, body) = post_chat(
+        app.clone(),
+        Some(&cookie),
+        json!({ "id": "../../../etc/passwd", "text": "hi" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("无效的会话 id"), "{body}");
+
+    // 4. 模型名带分隔符 → 422（它绝不能变成一个注入点）。
+    let (status, body) = post_chat(
+        app.clone(),
+        Some(&cookie),
+        json!({
+            "id": "11111111-2222-4333-8444-555555555555",
+            "text": "hi",
+            "model": "bad model\r\nX-Evil: 1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("无效的模型名"), "{body}");
+}
+
+/// 一个**格式合法**但本机不存在的会话：校验通过，读取失败，答案必须是 404
+/// 而不是 500 —— 这正是 `not_found_or_internal` 那条中文前缀契约的意义。
+#[tokio::test]
+async fn a_missing_session_is_reported_as_missing_not_as_a_server_fault() {
+    let _iso = isolate("chat-missing-session", Some("tok")).await;
+    let app = console_router();
+    let cookie = login_cookie_via(app.clone(), "tok").await;
+
+    let (status, body) = post_chat(
+        app,
+        Some(&cookie),
+        json!({ "id": "9d1c7f2e-0000-4000-8000-000000000000", "text": "hi" }),
+    )
+    .await;
+    // `prepare` 里的读取失败会走到事件流里的 `error` 帧（状态码仍是 200，因为
+    // 流已经开始了）。这里断言的是「它不会变成一个 500」这件事，两种合法结局
+    // 都接受：要么 404（若将来把读取提前到流开始之前），要么 200 + error 帧。
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::OK,
+        "unexpected status {status}: {body}"
+    );
+    if status == StatusCode::OK {
+        assert!(
+            body.contains("event: error"),
+            "the stream must report the failure: {body}"
+        );
+        // 三种合法的可操作措辞：目录不存在（本测试机器的实际情况 —— 隔离环境里
+        // 没有 `~/.claude/projects`）、会话不存在、或 id 无效。它们都由
+        // `claude_sessions` 给出，本测试只钉住「有话说，且不是 500」。
+        assert!(
+            body.contains("未找到") || body.contains("不存在") || body.contains("无效的"),
+            "the reason must be actionable: {body}"
+        );
+    }
+}

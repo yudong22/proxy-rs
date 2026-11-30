@@ -44,6 +44,8 @@ use std::path::PathBuf;
 
 use crate::claude_sessions::{Candidate, DetailArgs, SessionDetail, SessionRow, SessionSummary};
 
+/// 「在会话页里发一条消息」：组装上下文、复用主转发路径、把回复按转写行格式送回流。
+pub(crate) mod chat;
 pub(crate) mod claude;
 
 /// The Claude Code source's slug.

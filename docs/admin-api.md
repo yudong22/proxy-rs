@@ -316,3 +316,62 @@
 | 409 | `conflict` | 例如删除正在使用的默认身份 |
 | 422 | `invalid_request` | 参数不合法 |
 | 503 | `admin_disabled` | 未配置 `PROXY_API_TOKEN` |
+
+#### 发送一条消息（SSE，3.5.7）
+
+会话页底部的输入框不是搜索框，而是**真发送**：
+
+```
+POST /admin/api/sessions/chat
+Content-Type: application/json
+Cookie: <admin session>
+```
+
+```jsonc
+{
+  "source": "claude",          // 可选，缺省 = 默认来源（与 sessions_detail 同规则）
+  "id": "<session uuid>",      // 必填；由该来源自己的校验器判定
+  "text": "用户输入的原文",     // 必填，trim 后非空，≤ 32000 字符
+  "model": "claude-sonnet-5"   // 可选；缺省用会话最后用过的模型
+}
+```
+
+同一 `(source, id)` 同时只允许一条在途请求：第二条返回 **409**（不排队——排队会让用户
+第二条消息看到第一条的回复）。请求方断开时服务端会一并放弃上游流，不会继续烧 token。
+
+响应是 `text/event-stream`，**五种帧，顺序即语义**：
+
+| `event` | `data` | 何时 |
+|---|---|---|
+| `start` | `{session_id, source, model, turn_uuid, context_entries, dropped_entries}` | 转发**之前**（UI 立刻画出用户气泡） |
+| `line` | `{jsonl, entry}` | 一条消息定稿：user 行紧跟 `start`；assistant 行在流结束时 |
+| `delta` | `{text}` | 上游每出一个文本增量 |
+| `done` | `{finish_reason, assistant_uuid, usage:{input,output,cache_read,cache_write}}` | 正常结束 |
+| `error` | `{message}` | 任何阶段失败；发完即结束，不再有 `done` |
+
+**`delta` 是观感，`line` 是事实。** 前端用 `delta` 画字，收到 `line` 时用 `entry` 覆盖那个
+气泡——这保证「屏幕上看到的」与「落库的那一行」按构造是同一份文本。`jsonl` 字段是一整行
+（不含换行符）与 Claude Code 转写同构的 JSON：
+
+```jsonc
+{"type":"user","uuid":"…","parentUuid":null,"timestamp":"2026-11-11T12:00:00.000Z",
+ "sessionId":"…","cwd":"/Users/a/proj","version":"proxy-rs-3.5.7","gitBranch":"main",
+ "isSidechain":false,"userType":"external",
+ "message":{"role":"user","content":[{"type":"text","text":"用户原文"}]}}
+```
+
+把这两行 append 到任何 `.jsonl` 文件，它就能被本仓库自己的读取器读回同一份
+`SessionSummary` / `TimelineEntry`——这不是「像」，而是**同一个解析器的输入格式**。
+
+- 传给上游的上下文是**最近 40 条纯文本回合**（`CHAT_CONTEXT_ENTRIES`）；`tool_use` /
+  `tool_result` / `thinking` 不发（它们属于一个本版不做的工具循环），被丢弃的条数在
+  `start.dropped_entries` 里。`start.context_entries` 是实际带了几条——「它为什么不记得」
+  因此可查。
+- 请求走的是**主转发路径**（模型映射、凭据池、故障转移、401 续期全部生效），并写一条
+  `request_logs` 行，`route` 为 `/admin/sessions/chat`，会话 id 就是该会话自己的
+  `<source>:<id>`——所以页内对话与 CLI 流量同口径。
+- 本版**不落持久库、不写 `~/.claude` 档案**：消息只活在页面内存，刷新即失。这是刻意的
+  取舍（改写用户真实转写风险远大于收益），**与格式兼容性无关**。
+
+错误码：`400/422` 参数（`无效的…` / `消息不能为空` / `消息过长`）、`404` 来源或会话不存在、
+`401` 无会话 cookie、`409` 已有在途、`502` 上游失败（此时 body 里是一帧 `event: error`）。
