@@ -25,14 +25,14 @@ const MAX_PROMPT_CHARS: usize = 8_000;
 /// way: the pool's default credential when one is usable, otherwise the static
 /// key. Sending a login token as `x-api-key` is a 401, which is why the two are
 /// returned as a pair rather than flattened to a string.
-enum ImageIdentity {
+pub enum ImageIdentity {
     Credential(crate::workbuddy_auth::WorkBuddyCredential),
     StaticKey(String),
     None,
 }
 
 impl ImageIdentity {
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             ImageIdentity::Credential(c) => format!("credential {}", c.id),
             ImageIdentity::StaticKey(_) => "static key".to_string(),
@@ -72,7 +72,7 @@ pub async fn images_generations_handler(
             gui_logs
                 .push("WARN", format!("POST /v1/images/generations {}", message))
                 .await;
-            return reject_early(&stats, &headers, 400, &message).await;
+            return reject_early(&stats, &headers, "/v1/images/generations", 400, &message).await;
         }
     };
 
@@ -83,7 +83,7 @@ pub async fn images_generations_handler(
                 "POST /v1/images/generations rejected: empty prompt".to_string(),
             )
             .await;
-        return reject_early(&stats, &headers, 400, "`prompt` must not be empty").await;
+        return reject_early(&stats, &headers, "/v1/images/generations", 400, "`prompt` must not be empty").await;
     }
     if request.prompt.chars().count() > MAX_PROMPT_CHARS {
         let message = format!(
@@ -94,7 +94,7 @@ pub async fn images_generations_handler(
         gui_logs
             .push("WARN", format!("POST /v1/images/generations rejected: {}", message))
             .await;
-        return reject_early(&stats, &headers, 400, &message).await;
+        return reject_early(&stats, &headers, "/v1/images/generations", 400, &message).await;
     }
 
     // Resolve identity: pool first (image calls burn the same wallet as chat),
@@ -120,6 +120,7 @@ pub async fn images_generations_handler(
         return reject_early(
             &stats,
             &headers,
+            "/v1/images/generations",
             401,
             "no upstream credential available: import a WorkBuddy login state or set UPSTREAM_API_KEY",
         )
@@ -178,26 +179,29 @@ pub async fn images_generations_handler(
     // row that only appears on success would hide exactly the failures an
     // operator needs to see. `record_stats_row` warns once if the writer died,
     // rather than silently freezing the panel (same contract as the chat path).
-    record_image_row(
+    record_media_row(
         &stats,
         &headers,
-        &model,
-        requested_model.as_deref(),
-        duration_ms,
-        match &result {
-            Ok(_) => 200,
-            Err(error) => error_status_code(error),
-        },
-        match &result {
-            Ok(_) => None,
-            Err(error) => Some(error.to_string()),
+        MediaRow {
+            route: "/v1/images/generations",
+            model: &model,
+            client_model: requested_model.as_deref(),
+            duration_ms,
+            status: match &result {
+                Ok(_) => 200,
+                Err(error) => error_status_code(error),
+            },
+            error: match &result {
+                Ok(_) => None,
+                Err(error) => Some(error.to_string()),
+            },
         },
     )
     .await;
 
     match result {
         Ok(response) => {
-            log_success(&gui_logs, &response, elapsed).await;
+            log_success(&gui_logs, "/v1/images/generations", &response, elapsed).await;
             Ok(Json(response).into_response())
         }
         Err(error) => {
@@ -217,11 +221,19 @@ pub async fn images_generations_handler(
     }
 }
 
+/// Rate-limit test, exposed for the video module.
+///
+/// Same predicate as the chat/image paths: a quota signal cools the credential,
+/// a plain 400 does not.
+pub(crate) fn is_rate_limited_public(error: &crate::error::ProxyError) -> bool {
+    is_rate_limited(error)
+}
+
 /// Whether a failure should cool the credential down.
 ///
 /// Only rate-limit / quota shapes qualify: a 400 (bad prompt) says nothing about
 /// the account, and cooling it down would strand a healthy identity.
-fn is_rate_limited(error: &crate::error::ProxyError) -> bool {
+pub(crate) fn is_rate_limited(error: &crate::error::ProxyError) -> bool {
     let text = error.to_string();
     text.contains("429")
         || text.contains("402")
@@ -237,6 +249,7 @@ fn cooldown_ms() -> i64 {
 
 async fn log_success(
     logs: &Arc<LogBuffer>,
+    route: &str,
     response: &ImageGenerationResponse,
     elapsed: Duration,
 ) {
@@ -247,7 +260,8 @@ async fn log_success(
     logs.push(
         "INFO",
         format!(
-            "POST /v1/images/generations ok images={} credits={} in {:.1}s",
+            "POST {} ok images={} credits={} in {:.1}s",
+            route,
             response.data.len(),
             credits,
             elapsed.as_secs_f64()
@@ -305,7 +319,7 @@ mod tests {
 /// The stats table stores what the client saw, so this must agree with
 /// [`crate::error::ProxyError`]'s rendering — a row claiming 200 while the
 /// caller got a 502 is the kind of drift that makes the log untrustworthy.
-fn error_status_code(error: &crate::error::ProxyError) -> u16 {
+pub(crate) fn error_status_code(error: &crate::error::ProxyError) -> u16 {
     match error {
         crate::error::ProxyError::UpstreamRejected { status, .. } => *status,
         crate::error::ProxyError::Rejected { status, .. } => *status,
@@ -323,17 +337,35 @@ fn error_status_code(error: &crate::error::ProxyError) -> u16 {
 /// totals would inflate every 用量统计 figure that sums those columns. The
 /// credit cost itself is surfaced in the response body and the log line; the
 /// stats table's job here is presence, timing and outcome.
-async fn record_image_row(
+/// One media call's stats row.
+///
+/// A struct rather than eight positional arguments: with that many, two adjacent
+/// `&str`s (route/model) are trivially swappable at a call site and nothing would
+/// catch it.
+pub(crate) struct MediaRow<'a> {
+    pub route: &'a str,
+    pub model: &'a str,
+    pub client_model: Option<&'a str>,
+    pub duration_ms: i64,
+    pub status: u16,
+    pub error: Option<String>,
+}
+
+pub(crate) async fn record_media_row(
     stats: &Arc<crate::stats::StatsDb>,
     headers: &HeaderMap,
-    model: &str,
-    client_model: Option<&str>,
-    duration_ms: i64,
-    status: u16,
-    error: Option<String>,
+    row: MediaRow<'_>,
 ) {
     use crate::stats::{RequestOutcome, TokenRecord, UpstreamTiming};
 
+    let MediaRow {
+        route,
+        model,
+        client_model,
+        duration_ms,
+        status,
+        error,
+    } = row;
     let session = crate::proxy::resolve_session(headers, None);
     let tokens = TokenRecord {
         input: 0,
@@ -348,7 +380,7 @@ async fn record_image_row(
         RequestOutcome {
             model,
             client_model: client_model.unwrap_or(model),
-            route: "/v1/images/generations",
+            route,
             tokens: &tokens,
             duration_ms,
             timing: UpstreamTiming::default(),
@@ -374,10 +406,23 @@ async fn record_image_row(
 async fn reject_early(
     stats: &Arc<crate::stats::StatsDb>,
     headers: &HeaderMap,
+    route: &str,
     status: u16,
     message: &str,
 ) -> ProxyResult<Response> {
-    record_image_row(stats, headers, "", None, 0, status, Some(message.to_string())).await;
+    record_media_row(
+        stats,
+        headers,
+        MediaRow {
+            route,
+            model: "",
+            client_model: None,
+            duration_ms: 0,
+            status,
+            error: Some(message.to_string()),
+        },
+    )
+    .await;
 
     let error_type = match status {
         401 => "authentication_error",
@@ -394,4 +439,209 @@ async fn reject_early(
         })),
     )
         .into_response())
+}
+
+/// axum handler for `POST /v1/images/edits`.
+///
+/// Deliberately a sibling of the generation handler rather than a flag on it:
+/// the two differ in what a request *means* (source images are mandatory here),
+/// and folding them together would make the validation read as a pile of
+/// conditionals. Everything else — identity, pool cooldown, stats, origin
+/// failover — is shared by calling the same helpers.
+pub async fn images_edits_handler(
+    Extension(state): Extension<ImageRouteState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ProxyResult<Response> {
+    let config = state.config.clone();
+    let client = state.client.clone();
+    let gui_logs = state.logs.clone();
+    let pool = state.pool.clone();
+    let stats = state.stats.clone();
+
+    if !state.service.is_running() {
+        return Ok(crate::service::service_unavailable_response());
+    }
+
+    let request: super::request::ImageEditRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => {
+            let message = format!("invalid JSON body: {}", error);
+            gui_logs
+                .push("WARN", format!("POST /v1/images/edits {}", message))
+                .await;
+            return reject_early(&stats, &headers, "/v1/images/edits", 400, &message).await;
+        }
+    };
+
+    if request.prompt.trim().is_empty() {
+        return reject_early(&stats, &headers, "/v1/images/edits", 400, "`prompt` must not be empty").await;
+    }
+    if request.prompt.chars().count() > MAX_PROMPT_CHARS {
+        let message = format!(
+            "`prompt` is {} characters; the limit is {}",
+            request.prompt.chars().count(),
+            MAX_PROMPT_CHARS
+        );
+        return reject_early(&stats, &headers, "/v1/images/edits", 400, &message).await;
+    }
+
+    // An edit with no source image is not an edit. Rejecting here is the
+    // difference between "your request is wrong" and an opaque upstream 400.
+    let source_images = request
+        .image
+        .clone()
+        .map(|input| input.into_vec())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| !item.trim().is_empty())
+        .collect::<Vec<_>>();
+    if source_images.is_empty() {
+        return reject_early(
+            &stats,
+            &headers,
+            "/v1/images/edits",
+            400,
+            "`image` is required for an edit: pass a data URL, an HTTP(S) URL, or raw base64",
+        )
+        .await;
+    }
+    if source_images.len() > MAX_EDIT_IMAGE_COUNT {
+        let message = format!(
+            "{} source images supplied; the vendor accepts at most {}",
+            source_images.len(),
+            MAX_EDIT_IMAGE_COUNT
+        );
+        return reject_early(&stats, &headers, "/v1/images/edits", 400, &message).await;
+    }
+
+    let identity = resolve_image_identity(&config, &pool).await;
+    if matches!(identity, ImageIdentity::None) {
+        return reject_early(&stats, &headers, "/v1/images/edits", 401, NO_CREDENTIAL_MESSAGE).await;
+    }
+
+    // Editing uses the image-to-image model family; the client may still pin one.
+    let requested_model = request.model.clone();
+    let model = match requested_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(name) => config
+            .model_map
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string()),
+        None => super::model::FALLBACK_IMAGE_TO_IMAGE_MODEL.to_string(),
+    };
+
+    let started = std::time::Instant::now();
+    gui_logs
+        .push(
+            "INFO",
+            format!(
+                "POST /v1/images/edits model={} images={} size={} identity={}",
+                model,
+                source_images.len(),
+                request.size.as_deref().unwrap_or(super::request::DEFAULT_SIZE),
+                identity.label()
+            ),
+        )
+        .await;
+
+    let apply_auth = build_apply_auth(&config, &identity);
+
+    // Restore the normalised image list so every accepted spelling reaches the
+    // vendor in one shape.
+    let mut request = request;
+    if request.image.is_some() {
+        request.image = Some(super::request::ImageInput::Many(source_images.clone()));
+    }
+
+    let result = super::upstream::edit(&client, &config, &request, &model, apply_auth).await;
+    let elapsed = started.elapsed();
+    let duration_ms = elapsed.as_millis() as i64;
+
+    record_media_row(
+        &stats,
+        &headers,
+        MediaRow {
+            route: "/v1/images/edits",
+            model: &model,
+            client_model: requested_model.as_deref(),
+            duration_ms,
+            status: match &result {
+                Ok(_) => 200,
+                Err(error) => error_status_code(error),
+            },
+            error: match &result {
+                Ok(_) => None,
+                Err(error) => Some(error.to_string()),
+            },
+        },
+    )
+    .await;
+
+    match result {
+        Ok(response) => {
+            log_success(&gui_logs, "/v1/images/edits", &response, elapsed).await;
+            Ok(Json(response).into_response())
+        }
+        Err(error) => {
+            if let ImageIdentity::Credential(credential) = &identity {
+                if is_rate_limited(&error) {
+                    pool.mark_limited(&credential.id, cooldown_ms()).await;
+                }
+            }
+            gui_logs
+                .push("ERROR", format!("POST /v1/images/edits failed: {}", error))
+                .await;
+            Err(error)
+        }
+    }
+}
+
+/// Largest number of source images the vendor edit route documents.
+const MAX_EDIT_IMAGE_COUNT: usize = 3;
+
+/// Shared message for the "no credential anywhere" case.
+pub(crate) const NO_CREDENTIAL_MESSAGE: &str =
+    "no upstream credential available: import a WorkBuddy login state or set UPSTREAM_API_KEY";
+
+/// Resolve the identity that serves an image-family request.
+///
+/// Pool first (image calls burn the same wallet as chat), then the static key.
+/// The pool is keyed by session and an image has no session, so this uses the
+/// default credential — `pick("")` is exactly what `/v1/credits` does for the
+/// same reason.
+pub(crate) async fn resolve_image_identity(
+    config: &Config,
+    pool: &crate::session_pool::SharedCredentialPool,
+) -> ImageIdentity {
+    if config.credential_pool_enabled && pool.is_enabled().await {
+        if let Some(credential) = pool.pick("").await {
+            return ImageIdentity::Credential(credential);
+        }
+    }
+    match config.api_key.clone() {
+        Some(key) => ImageIdentity::StaticKey(key),
+        None => ImageIdentity::None,
+    }
+}
+
+/// Build the auth-header closure both image handlers pass upstream.
+///
+/// One helper so generation and editing cannot drift on identity rules — the
+/// failure mode there is a 401 that looks like a broken token.
+pub(crate) fn build_apply_auth(
+    config: &Config,
+    identity: &ImageIdentity,
+) -> impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + use<> {
+    let (api_key, credential): (Option<String>, Option<_>) = match identity {
+        ImageIdentity::Credential(credential) => {
+            (Some(credential.bearer().to_string()), Some(credential.clone()))
+        }
+        ImageIdentity::StaticKey(key) => (Some(key.clone()), None),
+        ImageIdentity::None => (None, None),
+    };
+    let config = config.clone();
+    move |req: reqwest::RequestBuilder| {
+        crate::proxy::apply_upstream_auth(req, &config, &api_key, credential.as_ref())
+    }
 }

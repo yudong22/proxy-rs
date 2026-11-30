@@ -38,6 +38,7 @@ pub mod settings;
 pub mod stats;
 pub mod translate;
 pub mod util;
+pub mod videos;
 pub mod workbuddy_auth;
 
 pub use config::{Config, ModelsFlavor};

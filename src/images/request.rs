@@ -228,3 +228,97 @@ mod tests {
         assert!(req.n.is_none());
     }
 }
+
+/// `POST /v1/images/edits` request body.
+///
+/// OpenAI-compatible shape: a prompt plus one or more source images. The vendor
+/// route is `{origin}/v2/images/edits` and takes the images as data URLs or
+/// public HTTP(S) URLs — exactly the forms the desktop client sends — so no
+/// multipart handling is needed here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImageEditRequest {
+    /// What to change about the source image(s).
+    pub prompt: String,
+    /// Source image(s). Data URL, public HTTP(S) URL, or raw base64.
+    ///
+    /// A single string is accepted as well as a list, because clients differ:
+    /// OpenAI's own API takes one `image` per call, while the vendor route takes
+    /// up to three references.
+    #[serde(default)]
+    pub image: Option<ImageInput>,
+    /// Upstream model id. Omitted clients get the image-to-image default.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Output size, `WIDTHxHEIGHT`.
+    #[serde(default)]
+    pub size: Option<String>,
+    /// Number of results.
+    #[serde(default)]
+    pub n: Option<u32>,
+    /// How closely to match the source image's style (vendor-specific). Higher
+    /// values stay closer to the original; only meaningful for editing.
+    #[serde(default)]
+    pub input_fidelity: Option<String>,
+    /// Accepted for compatibility; ignored by the vendor edit route.
+    #[serde(default)]
+    pub response_format: Option<String>,
+}
+
+/// One or many source images, in either spelling.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ImageInput {
+    /// A single image reference.
+    One(String),
+    /// Several image references (the vendor route accepts up to three).
+    Many(Vec<String>),
+}
+
+impl ImageInput {
+    /// Flatten to a list, dropping empty entries.
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            ImageInput::One(one) => vec![one],
+            ImageInput::Many(many) => many,
+        }
+    }
+}
+
+impl ImageEditRequest {
+    /// Translate to the vendor edit request body.
+    ///
+    /// The vendor edit route takes `{model, prompt, size, n, image:[...]}` and an
+    /// optional `input_fidelity`. It shares the Hunyuan branch rules with
+    /// generation: `n` must be present for `hunyuan-*`, and the OpenAI-only
+    /// fields are not sent to it.
+    pub fn for_model(&self, model: &str) -> Value {
+        let hunyuan = model.starts_with("hunyuan-");
+        let mut body = serde_json::json!({
+            "model": model,
+            "prompt": self.prompt,
+            "size": self.size.clone().unwrap_or_else(|| DEFAULT_SIZE.to_string()),
+        });
+
+        // The images are the whole point of this route; an empty list would be a
+        // confusing upstream 400, so the handler rejects it before we get here.
+        if let Some(input) = self.image.clone() {
+            body["image"] = serde_json::json!(input.into_vec());
+        }
+
+        if hunyuan {
+            body["n"] = serde_json::json!(self.n.unwrap_or(1).max(1));
+            if let Some(fidelity) = self.input_fidelity.clone() {
+                body["input_fidelity"] = serde_json::json!(fidelity);
+            }
+        } else {
+            if let Some(n) = self.n {
+                body["n"] = serde_json::json!(n);
+            }
+            if let Some(fidelity) = self.input_fidelity.clone() {
+                body["input_fidelity"] = serde_json::json!(fidelity);
+            }
+        }
+
+        body
+    }
+}

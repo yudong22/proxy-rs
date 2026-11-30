@@ -32,9 +32,12 @@ pub const ROUTE_LESS_MODELS: &[&str] = &["hunyuan-image-v3.0", "hunyuan-image-v3
 const CATALOG_TTL: Duration = Duration::from_secs(300);
 
 /// Cached result of the last successful catalog read: `(fetched_at, ids)`.
-static CATALOG_CACHE: OnceLock<std::sync::Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
+/// A fetched catalog and when it was read.
+type CatalogSnapshot = Option<(Instant, Vec<String>)>;
 
-fn cache() -> &'static std::sync::Mutex<Option<(Instant, Vec<String>)>> {
+static CATALOG_CACHE: OnceLock<std::sync::Mutex<CatalogSnapshot>> = OnceLock::new();
+
+fn cache() -> &'static std::sync::Mutex<CatalogSnapshot> {
     CATALOG_CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 

@@ -14,7 +14,8 @@
 
 use crate::api;
 use crate::credits;
-use crate::images::images_generations_handler;
+use crate::images::{images_edits_handler, images_generations_handler};
+use crate::videos::{video_generations_handler, video_image_to_video_handler, video_task_handler};
 use crate::metrics;
 use crate::proxy;
 use crate::service::ServiceController;
@@ -88,6 +89,23 @@ pub fn build_app_router(
         .route(
             "/v1/images/generations",
             post(images_generations_handler),
+        )
+        .route("/v1/images/edits", post(images_edits_handler))
+        // Video is a *task*, not a call: submit returns an id immediately and
+        // the caller polls it. Holding a connection open for the ~96 s a clip
+        // takes would tie up the gateway and time out most clients, so the
+        // polling is the caller's loop by design (see `crate::videos`).
+        .route(
+            "/v1/videos/generations",
+            post(video_generations_handler),
+        )
+        .route(
+            "/v1/videos/image-to-video",
+            post(video_image_to_video_handler),
+        )
+        .route(
+            "/v1/videos/generations/:id",
+            get(video_task_handler),
         )
         .route("/v1/models", get(proxy::list_models_handler))
         .route("/models", get(proxy::list_models_handler))

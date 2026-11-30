@@ -17,8 +17,11 @@ use std::time::Duration;
 const WORKBUDDY_IMAGE_ORIGINS: &[&str] =
     &["https://www.codebuddy.cn", "https://copilot.tencent.com"];
 
-/// Path appended to the resolved origin.
+/// Path appended to the resolved origin for text-to-image.
 const IMAGE_PATH: &str = "/v2/images/generations";
+
+/// Path appended to the resolved origin for image editing.
+const IMAGE_EDIT_PATH: &str = "/v2/images/edits";
 
 /// Generous but finite: one 1024x1024 image measured 9.6s, and the vendor
 /// queues under load. A caller that wants out sooner aborts the request.
@@ -141,7 +144,7 @@ pub(crate) fn decode_vendor_response(
     let created = data
         .get("created")
         .and_then(|c| c.as_i64())
-        .unwrap_or_else(|| chrono_free_now_secs());
+        .unwrap_or_else(chrono_free_now_secs);
 
     Ok(ImageGenerationResponse {
         created,
@@ -354,4 +357,45 @@ mod tests {
         let config = Config::default();
         assert!(image_origins(&config).is_err());
     }
+}
+
+/// Run an image edit, failing over across origins on transport/5xx failures.
+///
+/// Shares [`attempt`] with generation, so the two routes cannot disagree on what
+/// counts as retriable, how a vendor envelope is decoded, or which status is
+/// relayed. Only the path and the request body differ.
+pub(crate) async fn edit(
+    client: &reqwest::Client,
+    config: &Config,
+    request: &super::request::ImageEditRequest,
+    model: &str,
+    apply_auth: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> ProxyResult<ImageGenerationResponse> {
+    let origins = image_origins(config)?;
+    let body = request.for_model(model);
+    let mut last_error = String::from("all image origins failed");
+
+    for origin in origins {
+        let url = format!("{}{}", origin, IMAGE_EDIT_PATH);
+        tracing::debug!("POST {} (image edit)", url);
+
+        let req = client
+            .post(&url)
+            .timeout(IMAGE_TIMEOUT)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&body);
+        let req = apply_auth(req);
+
+        match attempt(req, model).await {
+            Attempt::Done(response) => return Ok(response),
+            Attempt::Fatal(error) => return Err(error),
+            Attempt::Retriable(error) => {
+                tracing::warn!("image edit origin {} failed: {}", url, error);
+                last_error = format!("{}: {}", url, error);
+            }
+        }
+    }
+
+    Err(ProxyError::Upstream(last_error))
 }

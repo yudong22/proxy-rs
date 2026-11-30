@@ -90,6 +90,27 @@ async fn post_images(app: axum::Router, body: &str) -> (StatusCode, Value) {
     (status, json)
 }
 
+
+/// POST `body` to an arbitrary route, returning `(status, parsed JSON)`.
+async fn post_to(app: axum::Router, uri: &str, body: &str) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request builds"),
+        )
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body collects");
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
 /// A WorkBuddy-flavoured config: this is the flavor the image route exists for.
 fn workbuddy_config() -> Config {
     Config {
@@ -220,4 +241,122 @@ async fn image_call_records_a_request_log_row() {
             .map(|r| r.route.clone())
             .collect::<Vec<_>>()
     );
+}
+
+// ── Image edits ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn edit_without_a_source_image_is_a_400() {
+    let _guard = isolate_log("images-edit-no-source.log").await;
+    let (status, body) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/images/edits",
+        r#"{"prompt":"make it night"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("image"),
+        "{:?}",
+        body
+    );
+}
+
+#[tokio::test]
+async fn edit_rejects_more_than_three_source_images() {
+    let _guard = isolate_log("images-edit-too-many.log").await;
+    let images: Vec<String> = (0..4).map(|i| format!("data:image/png;base64,AAA{}", i)).collect();
+    let body = serde_json::json!({ "prompt": "x", "image": images }).to_string();
+    let (status, json) = post_to(test_router(workbuddy_config()), "/v1/images/edits", &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", json);
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("3"),
+        "{:?}",
+        json
+    );
+}
+
+#[tokio::test]
+async fn edit_accepts_a_bare_string_image() {
+    // OpenAI sends one `image` per call; the vendor accepts a list. Both spellings
+    // must parse, or half the ecosystem fails validation.
+    let _guard = isolate_log("images-edit-string-image.log").await;
+    let body = serde_json::json!({
+        "prompt": "make it night",
+        "image": "data:image/png;base64,AAAA"
+    })
+    .to_string();
+    let (status, _) = post_to(test_router(workbuddy_config()), "/v1/images/edits", &body).await;
+    // Reaching the credential check (401) proves validation passed.
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ── Video ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn text_to_video_requires_a_prompt() {
+    let _guard = isolate_log("video-empty-prompt.log").await;
+    let (status, body) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/videos/generations",
+        r#"{"prompt":"   "}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+}
+
+#[tokio::test]
+async fn image_to_video_requires_visual_material() {
+    let _guard = isolate_log("video-i2v-no-image.log").await;
+    let (status, body) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/videos/image-to-video",
+        r#"{"prompt":"make it move"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("image"),
+        "{:?}",
+        body
+    );
+}
+
+#[tokio::test]
+async fn image_to_video_accepts_a_promptless_request_with_a_frame() {
+    let _guard = isolate_log("video-i2v-frame-only.log").await;
+    let (status, _) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/videos/image-to-video",
+        r#"{"image":"https://example.com/a.png"}"#,
+    )
+    .await;
+    // 401 = validation passed and it stopped at the credential check.
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn video_task_poll_route_exists() {
+    let _guard = isolate_log("video-poll-route.log").await;
+    let response = test_router(workbuddy_config())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/videos/generations/some-task-id")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("router responds");
+    // Not 404: the route is registered. 401 because no credential is available.
+    assert_ne!(response.status(), StatusCode::NOT_FOUND);
 }
