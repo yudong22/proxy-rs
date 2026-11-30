@@ -19,6 +19,7 @@
 - **OpenAI Responses 协议**（`/v1/responses`、`/backend-api/codex/responses`）：深度适配新一代智能体协议，供 Codex CLI 等工具直接接入第三方模型。
 - **OpenAI Chat Completions 直通**（`/v1/chat/completions`）：无缝透传原生 OpenAI 请求并享受全局路由与统计能力。
 - **扩展思考（Extended Thinking）**：智能识别客户端请求中的 `thinking` 参数，自动分流路由至专用的推理模型（`REASONING_MODEL`）。
+- **文生图**（`POST /v1/images/generations`）：OpenAI 兼容的出图接口，上游是 WorkBuddy 的 `{origin}/v2/images/generations`。图不是 token，塞不进 chat 的形状，所以这是唯一一条**不走翻译管线、直接转发到厂商专用路由**的能力。身份与账号池**复用聊天路径**（同一个 `apply_upstream_auth`：登录态走 Bearer + 指纹头组，静态密钥走 Bearer + `X-API-Key`，混用即 `401 {"message":"not_found"}`），429/配额冷却同样生效——图烧的是同一本账。**模型并进现有路由**：`/v1/models` 里图和聊天是同一份目录，同一张 `model_map` 对两者一视同仁，端点决定这次是对话还是出图；用 `IMAGE_MODELS="pic;my-cover"` 声明自定义图模型名，`IMAGE_API_ENDPOINT` 指定别的上游。**出图会花钱所以必须进统计**：成功、上游失败、验证拒绝三种结果都落 `request_logs` 一行，token 列刻意保持 0（厂商回的 token 是图像生成内部计数，混进聊天汇总会污染 `SUM()` 口径），成本由响应体 `credits` 体现。实测 1024×1024 单张约 9–17 s、6.8 credits，返回 COS URL（会过期）。**一个必须写下来的坑**：厂商目录里 `hunyuan-image-v3.0` 带 `text-to-image` 标签却没有注册路由，调用必得 `14401 route config not found`，真正能用的是 `hunyuan-image-alpha` —— 所以选模型不是「取目录第一个」，而是有一份黑名单并在广告时按解析后的真实目标过滤，**广告一个必然失败的模型比不广告更糟**。
 
 ### 2. 智能路由与上游容灾
 - **多上游故障转移**：`UPSTREAM_BASE_URL` 支持分号（`;`）配置多个端点。仅在遇到 `429`（限流）或 `5xx`（服务故障）时自动重试下一可用端点，业务错误快速失败。**上游在响应中途断流（body 被截断 / 连接重置）同样会自动换下一个端点重试**，而完整到达但无法解析的响应则直接报错（重试也只会在每个端点上同样失败）。
@@ -48,6 +49,8 @@
 - **会话浏览器（二级聚合）**：本地 Claude Code 会话按**项目目录**聚合成两级列表——组头显示该项目的会话数、最近活动时间与总体积（全部来自 `stat`，不打开会话文件），组内按时间倒序，超出 10 条折叠为「显示更多」。点开即读转写：用户提示 / 工具调用与结果 / 思考块按 Claude Code 自己的读法呈现，工具输出过长时**折叠而不滚动**。列表响应的 `groups[].key` 不透明，支持按组回查与组内分页。
   **会话地址可持久**：点击一个会话会把地址写成 `#sessions/<来源>/<id>`（`replaceState`，不产生历史条目），刷新、收藏、发给别人都能回到同一个会话；旧形态 `#sessions/<uuid>` 继续可用且恒等于默认来源。切到别的标签再回来时，会话也记得住（`localStorage` 里只有一条「上次打开」记录，URL 永远优先于它）。
   **来源可扩展**：`sources` 数组由注册表派生（`kind` / `slug` / `label` / `available` / `note`），DSH 现在作为「已知但暂不可读」登记并附原因；接入第二个来源是把一行从登记表挪进注册表，而不是改读取代码的中心。
+  **会话可续写（3.5.7）**：详情页底部的输入框是真发送——回车把**该会话已有的上下文**（最近 40 条纯文本回合）加上你这句话发给**本网关自己的上游**（复用同一套模型映射、账号池、故障转移与统计，所以页内对话与 CLI 流量同口径、进同一份日志），回复经 SSE **逐字流出**。Shift+Enter 换行；中文输入法候选词确认那一下回车**不会**误发（`isComposing` 守卫）。原来绑定在回车上的「页内搜索」迁到 `Ctrl/⌘+F`，能力没有消失。
+  **每条消息都写成一行可落库的 JSONL**：`start` / `delta` / `line` / `done` / `error` 五种帧里，`line` 是定稿——`jsonl` 字段是一整行与 **Claude Code 转写同构**的 JSON（`type` / `message.role` / `message.content` / `uuid` / `parentUuid` / `timestamp` / `cwd` / `version` / `usage`），`entry` 是它被**现有解析器**读出来的 `TimelineEntry`。于是「屏幕上看到的那段文字」与「落库的那一行」按构造是同一份（`line` 覆盖 `delta`），而那行 append 进任何 `.jsonl` 都能被同一个读取器读回。本版**只存在页面内存里**，不写你的 `~/.claude` 档案、也不落库——刷新即失，与「兼容格式」这条要求无关，是刻意的取舍。
 - **生态一键联动**：一键将代理地址、模型映射与 **Claude Code 权限模式**写入 `~/.claude/settings.json`（选 `bypassPermissions` 即零判定请求地全放行工具，详见[排障文档第 7 节](docs/troubleshooting-claude-code.md)）；DSH 则写入活动 profile 的 `cordis.patch.yml`（并顺带开启会话头，使日志按**会话**而非客户端版本归类），即开即用。
 - **macOS LaunchAgent**：原生支持开机自启无缝守护，优雅重启与单一实例防冲突。
 

@@ -182,12 +182,21 @@ export async function testUpstream(resultContainer) {
   resultContainer.className = 'test-result';
   try {
     const res = await invoke('test_upstream', { body: {} });
+    // `detail` is the backend's own sentence about what happened. Fall back to
+    // the status code rather than rendering the literal string "undefined",
+    // which is what an older backend (or a shape change) used to produce.
+    const detail =
+      typeof res?.detail === 'string' && res.detail.trim()
+        ? res.detail
+        : typeof res?.status === 'number'
+          ? `HTTP ${res.status}`
+          : '上游未返回诊断信息';
     if (res?.ok) {
       resultContainer.className = 'test-result ok';
-      resultContainer.textContent = `✓ 连通性测试通过 (${res.detail || '上游流式响应正常'})`;
+      resultContainer.textContent = `✓ 连通性测试通过 (${detail})`;
     } else {
       resultContainer.className = 'test-result err';
-      resultContainer.textContent = `✗ 测试异常: ${res ? res.detail : '未收到有效内容'}`;
+      resultContainer.textContent = `✗ 测试异常: ${detail}`;
     }
   } catch (err) {
     resultContainer.className = 'test-result err';

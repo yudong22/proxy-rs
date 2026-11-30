@@ -188,7 +188,7 @@ pub fn translate_response(
 }
 
 pub fn translate_models_list(resp: openai::ModelsListResponse) -> anthropic::ModelsListResponse {
-    let mut data: Vec<_> = resp
+    let data: Vec<_> = resp
         .data
         .into_iter()
         .map(|model| anthropic::ModelInfo {
@@ -198,18 +198,6 @@ pub fn translate_models_list(resp: openai::ModelsListResponse) -> anthropic::Mod
             model_type: "model".to_string(),
         })
         .collect();
-
-    // Advertise the virtual `free` model so clients can pin to it. It is not a
-    // real upstream id (the gateway resolves it per request), so expose it only
-    // once and only when the catalog would not already contain it.
-    if !data.iter().any(|m| m.id == FREE_MODEL_NAME) {
-        data.push(anthropic::ModelInfo {
-            created_at: "1970-01-01T00:00:00Z".to_string(),
-            display_name: FREE_MODEL_NAME.to_string(),
-            id: FREE_MODEL_NAME.to_string(),
-            model_type: "model".to_string(),
-        });
-    }
 
     let first_id = data.first().map(|m| m.id.clone());
     let last_id = data.last().map(|m| m.id.clone());

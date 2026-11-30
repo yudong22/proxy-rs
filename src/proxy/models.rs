@@ -42,7 +42,8 @@ pub async fn list_models_handler(
 
         match req_builder.send().await {
             Ok(response) if response.status().is_success() => {
-                let openai_resp: openai::ModelsListResponse = response.json().await?;
+                let mut openai_resp: openai::ModelsListResponse = response.json().await?;
+                augment_catalog_with_image_models(&mut openai_resp.data, &config);
                 let anthropic_resp = pipeline::translate_models_list(openai_resp);
                 return Ok(Json(anthropic_resp).into_response());
             }
@@ -118,17 +119,7 @@ async fn list_models_via_config(
         })
         .collect();
 
-    // Advertise the virtual `free` model so clients can pin to it. It is not a
-    // real upstream id (the gateway resolves it per request), so expose it only
-    // once and only when the catalog would not already contain it.
-    if !data.iter().any(|m| m.id == pipeline::FREE_MODEL_NAME) {
-        data.push(openai::ModelInfo {
-            id: pipeline::FREE_MODEL_NAME.to_string(),
-            object: Some("model".to_string()),
-            created: None,
-            owned_by: Some("proxy-free".to_string()),
-        });
-    }
+    augment_catalog_with_image_models(&mut data, config);
 
     let openai_resp = openai::ModelsListResponse {
         object: Some("list".to_string()),
@@ -157,5 +148,33 @@ pub(crate) fn translation_policy(config: &Config) -> pipeline::TranslationPolicy
         ignore_terms: config.system_prompt_ignore_terms.clone(),
         strip_model_suffix: config.models_flavor == ModelsFlavor::WorkBuddyConfig,
         sanitize_fingerprints: config.sanitize_fingerprints,
+    }
+}
+
+/// Append the advertised image models to a chat model catalog.
+///
+/// Image models are models, not a separate namespace: they appear in the same
+/// `GET /v1/models` list as every chat model, and the *endpoint* the client
+/// calls decides whether the request is a chat or an image generation. That is
+/// what lets one catalog and one `model_map` serve both.
+///
+/// Implemented here rather than in [`crate::images`] so this module does not
+/// depend on that one: `images` already depends on `proxy` for the shared
+/// upstream auth headers, and a dependency back the other way is a module cycle
+/// (`tests/admin_api.rs` pins the module graph to catch exactly this).
+///
+/// The filtering rules live in [`crate::config::advertised_image_models`], which
+/// this delegates to so the catalog and the handler cannot drift apart.
+fn augment_catalog_with_image_models(data: &mut Vec<openai::ModelInfo>, config: &Config) {
+    for id in crate::config::advertised_image_models(&config.image_models, &config.model_map) {
+        if data.iter().any(|m| m.id == id) {
+            continue;
+        }
+        data.push(openai::ModelInfo {
+            id,
+            object: Some("model".to_string()),
+            created: None,
+            owned_by: Some("proxy-image".to_string()),
+        });
     }
 }

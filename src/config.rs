@@ -59,6 +59,26 @@ pub struct Config {
     /// Optional gateway wallet-balance endpoint for `GET /v1/credits`.
     /// When unset, the WorkBuddy flavor auto-uses its billing resource endpoint.
     pub credits_endpoint: Option<String>,
+    /// Optional origin serving the vendor image-generation route
+    /// (`POST {origin}/v2/images/generations`), used by
+    /// `POST /v1/images/generations`.
+    ///
+    /// When unset, the WorkBuddy flavor falls back to its own origins
+    /// (www.codebuddy.cn, then copilot.tencent.com). Any other provider must set
+    /// this, because an unverified image route is worse than an honest error.
+    pub image_endpoint: Option<String>,
+    /// Image models this gateway advertises and accepts.
+    ///
+    /// These are merged into `GET /v1/models` alongside the chat catalog, so a
+    /// client discovers them from the same list it already reads, and they
+    /// resolve through the same `model_map` as every other model (see
+    /// [`crate::images::resolve_model`]). Supplied by the operator rather than
+    /// probed, because "which image model works" is a routing fact at the
+    /// vendor, not a capability the catalog reports honestly.
+    ///
+    /// Empty means "only the built-in verified default"
+    /// (`hunyuan-image-alpha`).
+    pub image_models: Vec<String>,
     /// When true, a WorkBuddy credential pool is active: the proxy presents the
     /// imported login-state credentials instead of the static `api_key`, with
     /// default-first routing and 4xx failover stickiness (session_pool.rs).
@@ -95,6 +115,8 @@ impl Default for Config {
             models_config_url: None,
             models_flavor: ModelsFlavor::OpenAI,
             credits_endpoint: None,
+            image_endpoint: None,
+            image_models: Vec::new(),
             sanitize_fingerprints: false,
             force_stream_upstream: false,
             intercept_safety_classifier: false,
@@ -229,6 +251,16 @@ impl Config {
         }
         if let Some(endpoint) = non_empty_env("CREDITS_API_ENDPOINT") {
             self.credits_endpoint = Some(endpoint);
+        }
+        if let Some(endpoint) = non_empty_env("IMAGE_API_ENDPOINT") {
+            self.image_endpoint = Some(endpoint);
+        }
+        if let Some(models) = non_empty_env("IMAGE_MODELS") {
+            self.image_models = models
+                .split([';', ','])
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
         }
 
         if let Some(terms) = non_empty_env("PROXY_SYSTEM_PROMPT_IGNORE_TERMS")
@@ -812,4 +844,40 @@ mod tests {
         };
         assert_eq!(config.bind, "127.0.0.1");
     }
+}
+
+/// Image models this gateway advertises in `GET /v1/models`.
+///
+/// Pure and lives in `config` because both sides need it: the image route uses
+/// it to decide what it accepts, and the model catalog uses it to decide what it
+/// lists. Keeping it here is what lets `proxy` avoid depending on `images` — the
+/// module graph is pinned by `tests/admin_api.rs`, and `images` already depends
+/// on `proxy` for the shared upstream auth headers.
+///
+/// The operator's ids come first, then the built-in verified default, and any id
+/// whose *resolved* upstream is a known route-less model is dropped: advertising
+/// a model that always fails with `14401 route config not found` is worse than
+/// not advertising it.
+pub fn advertised_image_models(
+    configured: &[String],
+    model_map: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in configured {
+        let id = id.trim().to_string();
+        if id.is_empty() || out.contains(&id) {
+            continue;
+        }
+        out.push(id);
+    }
+    let fallback = crate::images::FALLBACK_TEXT_TO_IMAGE_MODEL.to_string();
+    if !out.contains(&fallback) {
+        out.push(fallback);
+    }
+
+    out.retain(|id| {
+        let upstream = model_map.get(id).cloned().unwrap_or_else(|| id.clone());
+        !crate::images::is_route_less_model(&upstream)
+    });
+    out
 }

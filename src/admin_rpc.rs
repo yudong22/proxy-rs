@@ -683,9 +683,15 @@ async fn test_upstream(state: &Arc<AdminState>) -> Result<Value> {
             s.completion_model.trim().to_string()
         }
     };
+    // `stream: true` is required, not optional: this upstream rejects non-stream
+    // bodies outright with `11101 Non-stream chat request is currently not
+    // supported`, so a non-streaming probe failed against a perfectly healthy
+    // gateway and reported it as a connection problem. The proxy itself forces
+    // streaming for the same reason (`force_stream`); the probe must match.
     let body = json!({
         "model": model,
         "max_tokens": 8,
+        "stream": true,
         "messages": [{ "role": "user", "content": "ping" }],
     });
     let resp = client
@@ -697,6 +703,14 @@ async fn test_upstream(state: &Arc<AdminState>) -> Result<Value> {
         .map_err(|e| anyhow!("连接上游失败: {e}"))?;
     let status = resp.status();
     let ms = started.elapsed().as_millis() as u64;
+
+    // Read the body so a failure can say *why*. Without this the UI could only
+    // report the status code, and the two most common causes here — a wrong
+    // credential (`401 {"message":"not_found"}`) and an unapproved channel
+    // (`11-128`) — are indistinguishable from a bare number.
+    let body_text = resp.text().await.unwrap_or_default();
+    let ok = status.is_success();
+
     state
         .logs
         .push(
@@ -704,8 +718,24 @@ async fn test_upstream(state: &Arc<AdminState>) -> Result<Value> {
             format!("上游连通性测试: {} -> {}, {} ms", url, status, ms),
         )
         .await;
+
+    // `detail` is part of the contract: the console renders it verbatim on both
+    // outcomes (`ui/src/views/settings/save.js`). It used to be omitted, so a
+    // failed probe printed "测试异常: undefined" and told the user nothing.
+    let detail = if ok {
+        format!("上游流式响应正常 · {} · {} ms", status.as_u16(), ms)
+    } else {
+        format!(
+            "HTTP {} · {} ms · {}",
+            status.as_u16(),
+            ms,
+            crate::util::truncate(body_text.trim(), 300)
+        )
+    };
+
     Ok(json!({
-        "ok": status.is_success(),
+        "ok": ok,
+        "detail": detail,
         "status": status.as_u16(),
         "url": url,
         "latency_ms": ms,

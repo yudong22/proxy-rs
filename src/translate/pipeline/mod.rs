@@ -34,7 +34,7 @@ mod sanitize;
 
 pub use normalize::*;
 pub use policy::*;
-pub use routing::*;
+pub(crate) use routing::*;
 pub(crate) use sanitize::*;
 
 #[cfg(test)]
@@ -56,25 +56,6 @@ mod tests {
 
     fn default_policy() -> TranslationPolicy {
         policy_from(&Config::default())
-    }
-
-    /// Serialises the tests in this module that read or write `PROXY_FREE_*`.
-    ///
-    /// `resolve_free_model` reads four process-global env vars, and
-    /// `free_node_accessors_default_and_overridable` writes two of them. Rust
-    /// runs tests in parallel threads inside one process, so without this the
-    /// writer can land between two reads inside a single resolution — which is
-    /// exactly how `free_model_resolves_to_a_concrete_node_never_itself` came to
-    /// fail on CI (measured: 3 failures in 60 full runs, always this test).
-    ///
-    /// The lock alone would not be enough if the assertion compared two
-    /// independently-timed resolutions; the test pins both by asserting against
-    /// `resolve_free_model()` under the same lock, so the clock cannot cross a
-    /// window boundary between them either.
-    static FREE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn free_env_lock() -> std::sync::MutexGuard<'static, ()> {
-        FREE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     // ---- model resolution ---------------------------------------------------
@@ -150,64 +131,6 @@ mod tests {
 
         let on = policy_with(None, None, &[], true);
         assert_eq!(resolve_upstream_model("m[1M]", None, &on), "m");
-    }
-
-    // ---- virtual `free` model -------------------------------------------------
-
-    #[test]
-    fn free_model_resolves_to_a_concrete_node_never_itself() {
-        // Holds the lock across both resolutions: the expected value is derived
-        // from the same clock and the same env as the value under test, so a
-        // writer or a minute/hour boundary must not be able to land between them.
-        let _guard = free_env_lock();
-        // `free` is virtual: it must be rewritten to a real upstream node
-        // (hy3 by day, hy4-preview by night) and must never reach upstream
-        // verbatim, regardless of any configured override.
-        let p = default_policy();
-        let resolved = resolve_upstream_model(FREE_MODEL_NAME, Some(&"override".to_string()), &p);
-        assert_ne!(resolved, FREE_MODEL_NAME);
-        assert_eq!(resolved, resolve_free_model());
-    }
-
-    #[test]
-    fn night_window_wraps_past_midnight() {
-        // Default free schedule: local 23:00–08:00.
-        assert!(is_night_hour(23, 23, 8));
-        assert!(is_night_hour(0, 23, 8));
-        assert!(is_night_hour(7, 23, 8));
-        assert!(!is_night_hour(8, 23, 8));
-        assert!(!is_night_hour(22, 23, 8));
-        assert!(!is_night_hour(12, 23, 8));
-    }
-
-    #[test]
-    fn non_wrapping_window() {
-        assert!(is_night_hour(2, 0, 8));
-        assert!(!is_night_hour(8, 0, 8));
-        assert!(!is_night_hour(23, 0, 8));
-    }
-
-    #[test]
-    fn free_node_accessors_default_and_overridable() {
-        let _guard = free_env_lock();
-        // Defaults: night node is hy4-preview, degraded (daytime) node is hy3,
-        // and the degrade target must differ from the night node so the
-        // night→day fallback actually switches models.
-        let night = free_night_model();
-        let day = free_degraded_model();
-        assert_eq!(night, "hy4-preview");
-        assert_eq!(day, "hy3");
-        assert_ne!(night, day);
-
-        // The degradation helpers read the same env knobs as resolve_free_model,
-        // so overriding the day/night nodes stays consistent end-to-end.
-        std::env::set_var("PROXY_FREE_NIGHT_MODEL", "hy4");
-        std::env::set_var("PROXY_FREE_DAY_MODEL", "hy3-pro");
-        assert_eq!(free_night_model(), "hy4");
-        assert_eq!(free_degraded_model(), "hy3-pro");
-        assert_ne!(free_night_model(), free_degraded_model());
-        std::env::remove_var("PROXY_FREE_NIGHT_MODEL");
-        std::env::remove_var("PROXY_FREE_DAY_MODEL");
     }
 
     fn req_with_model(model: &str, extra: Value) -> anthropic::AnthropicRequest {
@@ -983,8 +906,10 @@ mod tests {
 
         let result = translate_models_list(response);
         assert_eq!(result.first_id.as_deref(), Some("gpt-4o-mini"));
-        // The virtual `free` model is appended after the upstream catalog.
-        assert_eq!(result.last_id.as_deref(), Some(FREE_MODEL_NAME));
+        // The catalog is passed through verbatim: no entry is appended, so the
+        // last id is the upstream's own last id.
+        assert_eq!(result.last_id.as_deref(), Some("gpt-5-chat"));
+        assert_eq!(result.data.len(), 2);
         assert!(!result.has_more);
     }
 
@@ -995,10 +920,11 @@ mod tests {
             data: vec![],
         };
         let result = translate_models_list(response);
-        // Even an empty upstream catalog advertises the virtual `free` model.
-        assert_eq!(result.data.len(), 1);
-        assert_eq!(result.data[0].id, FREE_MODEL_NAME);
-        assert_eq!(result.first_id.as_deref(), Some(FREE_MODEL_NAME));
+        // An empty upstream catalog stays empty: the gateway advertises nothing
+        // it did not receive.
+        assert!(result.data.is_empty());
+        assert_eq!(result.first_id, None);
+        assert_eq!(result.last_id, None);
     }
     // ---- DeepSeek Harness identity neutralization --------------------------
     //

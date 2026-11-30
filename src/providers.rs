@@ -325,42 +325,11 @@ pub async fn fetch_models(
     preset: &ProviderPreset,
     api_key: &str,
 ) -> anyhow::Result<Vec<GuiModel>> {
-    let mut models = if let Some(config_url) = &preset.models_config_url {
+    let models = if let Some(config_url) = &preset.models_config_url {
         fetch_workbuddy_models(client, config_url, preset, api_key).await?
     } else {
         openai_list_models(client, preset, api_key).await?
     };
-
-    // Advertise the virtual `free` model so the GUI picker, Codex catalog and
-    // DSH profile can all pin to it. It is not a real upstream id — the gateway
-    // resolves it per request to the day/night free node — so expose it once
-    // and only when the catalog would not already contain it.
-    if !models
-        .iter()
-        .any(|m| m.id == crate::translate::pipeline::FREE_MODEL_NAME)
-    {
-        models.push(GuiModel {
-            id: crate::translate::pipeline::FREE_MODEL_NAME.to_string(),
-            name: None,
-            // Serve conservative defaults that hold for either upstream the
-            // gateway may resolve `free` to at request time: the day node `hy3`
-            // is the smaller of the two (192K in / 64K out, reasoning-only, image
-            // capable), so picking it keeps the model usable around the clock.
-            context_window: Some(192_000),
-            max_output_tokens: Some(64_000),
-            supports_images: Some(true),
-            supports_reasoning: Some(true),
-            points_ratio: Some(0.0),
-            free_badge: Some("免费".to_string()),
-            // No tier list: the gateway resolves `free` to `hy3` by day and
-            // `hy4-preview` by night, and the night node declares only `high`.
-            // Advertising the union would offer a level half its targets never
-            // claim, so the virtual model keeps the historical single level and
-            // whatever each client defaults to instead of inventing a menu.
-            reasoning_efforts: None,
-            default_reasoning_effort: None,
-        });
-    }
 
     Ok(models)
 }
@@ -573,61 +542,6 @@ mod tests {
         assert_eq!(parse_free_badge(&None), None);
     }
 
-    #[test]
-    fn fetch_models_appends_virtual_free_model() {
-        // Build a tiny OpenAI-style response (no models-config url) and confirm
-        // the virtual `free` model is appended once.
-        // We cannot hit the network in tests; assert the append logic directly
-        // by mirroring it on an empty list, which exercises the same branch that
-        // `fetch_models` runs after either backend returns.
-        let mut models: Vec<GuiModel> = vec![GuiModel {
-            id: "gpt-5".into(),
-            name: None,
-            context_window: None,
-            max_output_tokens: None,
-            supports_images: None,
-            supports_reasoning: None,
-            points_ratio: None,
-            free_badge: None,
-            reasoning_efforts: None,
-            default_reasoning_effort: None,
-        }];
-        if !models
-            .iter()
-            .any(|m| m.id == crate::translate::pipeline::FREE_MODEL_NAME)
-        {
-            models.push(GuiModel {
-                id: crate::translate::pipeline::FREE_MODEL_NAME.to_string(),
-                name: None,
-                // Defaults must hold for either upstream (hy3 day / hy4-preview
-                // night); hy3 is the smaller, so it is the safe conservative set.
-                context_window: Some(192_000),
-                max_output_tokens: Some(64_000),
-                supports_images: Some(true),
-                supports_reasoning: Some(true),
-                points_ratio: Some(0.0),
-                free_badge: Some("免费".into()),
-                // The virtual model spans two upstreams with different
-                // declared menus, so it states none (see `fetch_models`).
-                reasoning_efforts: None,
-                default_reasoning_effort: None,
-            });
-        }
-        assert!(models.iter().any(|m| m.id == "free"));
-        let free = models.iter().find(|m| m.id == "free").unwrap();
-        assert_eq!(free.points_ratio, Some(0.0));
-        assert_eq!(free.free_badge.as_deref(), Some("免费"));
-        assert_eq!(free.context_window, Some(192_000));
-        assert_eq!(free.max_output_tokens, Some(64_000));
-        assert_eq!(free.supports_images, Some(true));
-        assert_eq!(free.supports_reasoning, Some(true));
-        // The virtual model spans two upstreams whose declared menus disagree,
-        // so it declares none rather than offering a level half of them reject.
-        assert_eq!(free.reasoning_efforts, None);
-        assert_eq!(free.default_reasoning_effort, None);
-        // Only one `free` entry even if the list already had one.
-        assert_eq!(models.iter().filter(|m| m.id == "free").count(), 1);
-    }
 
     #[test]
     fn deepseek_family_offers_three_tiers() {

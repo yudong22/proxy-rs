@@ -231,14 +231,7 @@ pub(crate) async fn finalize_request(
         }
         Some(message) => {
             let duration_ms = start.elapsed().as_millis() as i64;
-            // A `free` request that failed before upstream mapping still gets
-            // billed under the node it would have used, so failures group with
-            // successes instead of under the virtual name.
-            let served_model = if client_model == crate::translate::pipeline::FREE_MODEL_NAME {
-                crate::translate::pipeline::resolve_free_model()
-            } else {
-                client_model.to_string()
-            };
+            let served_model = client_model.to_string();
             // Record the failed request in the stats DB with estimated input tokens.
             let failed_tokens = TokenRecord {
                 input: estimated_input_tokens,

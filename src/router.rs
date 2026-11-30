@@ -14,6 +14,7 @@
 
 use crate::api;
 use crate::credits;
+use crate::images::images_generations_handler;
 use crate::metrics;
 use crate::proxy;
 use crate::service::ServiceController;
@@ -47,6 +48,15 @@ pub fn build_app_router(
     pool: crate::session_pool::SharedCredentialPool,
     client_auth: Arc<crate::client_accounts::ClientAuthState>,
 ) -> Router {
+    let images_state = crate::images::ImageRouteState {
+        config: config.clone(),
+        client: client.clone(),
+        logs: logs.clone(),
+        pool: pool.clone(),
+        service: service_ctrl.clone(),
+        stats: stats.clone(),
+    };
+
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -74,6 +84,10 @@ pub fn build_app_router(
         .route(
             "/chat/completions",
             post(proxy::chat_completions_proxy_handler),
+        )
+        .route(
+            "/v1/images/generations",
+            post(images_generations_handler),
         )
         .route("/v1/models", get(proxy::list_models_handler))
         .route("/models", get(proxy::list_models_handler))
@@ -132,6 +146,10 @@ pub fn build_app_router(
         .layer(Extension(stats))
         .layer(Extension(pool))
         .layer(Extension(client_auth.clone()))
+        // The image route is not part of the chat pipeline: it has its own
+        // state struct so it cannot accidentally acquire a dependency on the
+        // chat extractors.
+        .layer(Extension(images_state))
         // Inbound access-key gate. `.route_layer` keeps it off the fallback and
         // out of the way of 404s; `TraceLayer`/`cors` sit *outside* it so a 401
         // still carries CORS headers and reaches the browser as a readable
