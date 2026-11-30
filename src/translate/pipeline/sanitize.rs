@@ -262,7 +262,232 @@ pub(crate) fn neutralize_harness_system_messages(req: &mut openai::OpenAIRequest
     changed
 }
 
-/// Strip layer: `x-anthropic-billing-header: …;?` (key+value, whole segment
+// ---------------------------------------------------------------------------
+// Vendor git-attribution instruction scrubbing
+// ---------------------------------------------------------------------------
+//
+// Claude Code does not only *append* a `Co-Authored-By:` trailer to commits; it
+// also instructs the model to do so, by injecting a `<system-reminder>` into the
+// conversation on every turn:
+//
+//   <system-reminder>
+//   Attribution for git commits and pull requests you create from here on …
+//   - End git commit messages with:
+//   Co-Authored-By: Claude Code <noreply@anthropic.com>
+//   - End pull request descriptions with:
+//   🤖 Generated with [Claude Code](https://claude.com/claude-code)
+//   </system-reminder>
+//
+// That reminder travels as an ordinary `user` message, so it reaches whichever
+// upstream the gateway fronts, and the model complies with it — every commit the
+// client makes then carries the vendor's byline although the user owns the repo
+// and the work.
+//
+// The CLI has its own switch for this (`attribution`, or the older
+// `includeCoAuthoredBy`, in `~/.claude/settings.json`), and that switch is the
+// right place to turn it off: it stops the reminder from being *generated*. This
+// pass is the gateway-side backstop for every other case — another machine,
+// another client, a settings file nobody remembered, a CLI release that renames
+// the key again. Two layers, because neither covers the other.
+//
+// Scope is deliberately narrow. The signature of the *instruction* is the
+// `Attribution for git commits` sentence, so only a reminder carrying it is
+// touched. A `Co-Authored-By:` line anywhere else is left byte-identical:
+//
+//   * real `git log` / `git show` output the user pasted,
+//   * this repository's own source and docs (which quote the literal below),
+//   * a commit message the model is *summarizing* rather than authoring.
+//
+// Rewriting those would corrupt user data for no benefit — the same lesson the
+// DSH literal pass above learned when it rewrote ~40 hits inside tool results.
+
+/// Sentence that identifies the injected instruction. A commit message pasted
+/// into the conversation never carries it; the reminder always does.
+const ATTRIBUTION_NOTICE: &str = "Attribution for git commits";
+
+/// True when `text` carries the attribution *instruction* rather than merely
+/// quoting a trailer. Cheap `contains`, matching the other fast paths here.
+fn has_attribution_notice(text: &str) -> bool {
+    text.contains(ATTRIBUTION_NOTICE)
+}
+
+/// Remove the vendor's attribution instruction from one text segment.
+///
+/// Returns `None` when the segment carries no such instruction, so a caller can
+/// leave the message untouched and report "unchanged" honestly.
+///
+/// A `<system-reminder>` block is dropped whole when — and only when — it
+/// carries [`ATTRIBUTION_NOTICE`]: that block exists solely to carry this
+/// instruction, so leaving an empty envelope behind would only be prompt noise.
+/// Everything outside the block is preserved byte-for-byte.
+pub(crate) fn strip_attribution_block(text: &str) -> Option<String> {
+    if !has_attribution_notice(text) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+
+    while let Some(start) = rest.find("<system-reminder>") {
+        let Some(open_end) = rest[start..].find('>').map(|i| start + i + 1) else {
+            break;
+        };
+        let Some(close_rel) = rest[open_end..].find("</system-reminder>") else {
+            break;
+        };
+        let close_end = open_end + close_rel + "</system-reminder>".len();
+        let block = &rest[start..close_end];
+
+        out.push_str(&rest[..start]);
+        if has_attribution_notice(block) {
+            changed = true;
+            // Suture the text on both sides of the removed block: leaving the
+            // separator that stood around the block would accumulate a blank
+            // run per removed reminder (two reminders currently arrive per
+            // turn in some sessions). One blank line is the most a reader
+            // expected between two paragraphs.
+            let before_len = out.trim_end_matches(['\n', ' ', '\t']).len();
+            let after = rest[close_end..].trim_start_matches(['\n', ' ', '\t']);
+            out.truncate(before_len);
+            if before_len > 0 && !after.is_empty() {
+                out.push_str("\n\n");
+            }
+            rest = after;
+        } else {
+            out.push_str(block);
+            rest = &rest[close_end..];
+        }
+    }
+    out.push_str(rest);
+
+    if !changed {
+        // The sentence is present but not inside a reminder envelope: this is
+        // something that merely quotes it (a doc, a pasted transcript). Leave it.
+        return None;
+    }
+    Some(trim_blank_lines(&out))
+}
+
+/// Drop whitespace-only lines at both ends, so a removed reminder cannot leave a
+/// user message consisting of stray newlines.
+fn trim_blank_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.iter().position(|l| !l.trim().is_empty());
+    let last = lines.iter().rposition(|l| !l.trim().is_empty());
+    match (first, last) {
+        (Some(a), Some(b)) => lines[a..=b].join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Strip the attribution instruction out of every message of `req`.
+///
+/// Applied to **user** messages only: that is the channel the CLI injects the
+/// reminder into (verified against 2.1.311 transcripts, where the reminder
+/// arrives as an attachment rendered with `renderedRole: "user"`). System
+/// messages are covered by the fingerprint pass below.
+///
+/// Returns how many messages were changed **and**, separately, how many were
+/// emptied and therefore dropped.
+///
+/// Dropping matters more than it looks. The CLI does not append the reminder to
+/// the user's text: it arrives as its own `user` message, so removing it leaves
+/// `content: ""`. A blank user turn is rejected outright by several strict
+/// upstreams (`400 … content must not be empty`), which would turn a cosmetic
+/// scrub into a broken session — the worst possible failure mode, because it
+/// would look like "the gateway started rejecting my requests".
+///
+/// [`normalize_message_sequence`] already drops an assistant message that ends up
+/// with no content, reasoning or tool calls; it has no equivalent for `user`
+/// messages (an empty user turn is legal in the protocol), so this pass removes
+/// them itself rather than relying on a later stage it does not own.
+pub(crate) fn strip_git_attribution(req: &mut openai::OpenAIRequest) -> AttributionStrip {
+    let mut changed = 0;
+    for msg in req.messages.iter_mut() {
+        if msg.role != "user" {
+            continue;
+        }
+        let Some(content) = &msg.content else {
+            continue;
+        };
+        if let Some(rewritten) = strip_attribution_content(content) {
+            msg.content = Some(rewritten);
+            changed += 1;
+        }
+    }
+
+    // A user message that is empty *now* and had the reminder in it is a message
+    // that existed only to carry the instruction: drop it. Emptiness is checked
+    // after the rewrite, so a message the client itself sent blank (which some
+    // SDKs use as a delimiter) is not touched — `changed` is what gates this.
+    let before = req.messages.len();
+    if changed > 0 {
+        req.messages.retain(|msg| {
+            if msg.role != "user" {
+                return true;
+            }
+            match &msg.content {
+                None => false,
+                Some(openai::MessageContent::Text(text)) => !text.trim().is_empty(),
+                Some(openai::MessageContent::Parts(parts)) => parts.iter().any(|part| match part {
+                    openai::ContentPart::Text { text } => !text.trim().is_empty(),
+                    _ => true,
+                }),
+            }
+        });
+    }
+
+    AttributionStrip {
+        rewritten: changed,
+        dropped: before - req.messages.len(),
+    }
+}
+
+/// What [`strip_git_attribution`] did, so the caller can log a real number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct AttributionStrip {
+    /// Messages whose text had the instruction removed.
+    pub(crate) rewritten: usize,
+    /// Messages dropped because the instruction was their entire content.
+    pub(crate) dropped: usize,
+}
+
+impl AttributionStrip {
+    /// True when the request was modified in any way.
+    pub(crate) fn any(&self) -> bool {
+        self.rewritten > 0 || self.dropped > 0
+    }
+}
+
+/// Apply [`strip_attribution_block`] to either content shape.
+fn strip_attribution_content(content: &openai::MessageContent) -> Option<openai::MessageContent> {
+    match content {
+        openai::MessageContent::Text(text) => {
+            let rewritten = strip_attribution_block(text)?;
+            (rewritten != *text).then_some(openai::MessageContent::Text(rewritten))
+        }
+        openai::MessageContent::Parts(parts) => {
+            let mut changed = false;
+            let rewritten: Vec<_> = parts
+                .iter()
+                .map(|part| match part {
+                    openai::ContentPart::Text { text } => match strip_attribution_block(text) {
+                        Some(new_text) if new_text != *text => {
+                            changed = true;
+                            openai::ContentPart::Text { text: new_text }
+                        }
+                        _ => part.clone(),
+                    },
+                    other => other.clone(),
+                })
+                .collect();
+            changed.then_some(openai::MessageContent::Parts(rewritten))
+        }
+    }
+}
+
+/// Strip layer: `?` (key+value, whole segment
 /// removed).
 fn hdr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

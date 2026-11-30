@@ -1325,6 +1325,248 @@ mod tests {
         );
     }
 
+    // ---- vendor git-attribution instruction -------------------------------
+    //
+    // The literal below is the reminder Claude Code 2.1.311 injects, copied
+    // verbatim out of a real session transcript (~/.claude/projects/…, an
+    // attachment rendered with `renderedRole: "user"`). Keeping the capture
+    // verbatim matters: the CLI reflowed this text between 2.1.277 and 2.1.311
+    // (`Claude Code` → `Claude` in the trailer), and a hand-tidied fixture would
+    // have hidden that.
+
+    /// The injection as it arrives in the conversation.
+    const ATTRIBUTION_REMINDER: &str = "<system-reminder>\n\
+Attribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a previous copy of this reminder; the user's own instructions about these lines, such as a CLAUDE.md or memory rule, take precedence over this reminder, but do not add attribution lines this reminder leaves out):\n\
+- End git commit messages with:\n\
+Co-Authored-By: Claude <noreply@anthropic.com>\n\
+- End pull request descriptions with:\n\
+🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\
+</system-reminder>";
+
+    /// The real capture must lose the instruction and its trailer entirely: a
+    /// model that never sees `Co-Authored-By:` cannot append one.
+    #[test]
+    fn strips_the_real_attribution_reminder() {
+        let out = strip_attribution_block(ATTRIBUTION_REMINDER).expect("reminder must be stripped");
+        assert!(
+            !out.contains("Co-Authored-By"),
+            "trailer instruction survived: {out:?}"
+        );
+        assert!(
+            !out.contains("noreply@anthropic.com"),
+            "vendor address survived: {out:?}"
+        );
+        assert!(
+            !out.contains("Generated with"),
+            "PR footer instruction survived: {out:?}"
+        );
+        assert!(
+            !out.contains("system-reminder"),
+            "the emptied envelope must go too: {out:?}"
+        );
+        assert_eq!(out, "", "the reminder was the whole message");
+    }
+
+    /// A reminder appended to a real user message removes only the reminder.
+    #[test]
+    fn keeps_the_user_message_around_the_reminder() {
+        let text = format!("把 v3.6.0 的改动提交一下。\n\n{ATTRIBUTION_REMINDER}");
+        let out = strip_attribution_block(&text).expect("reminder stripped");
+        assert_eq!(out, "把 v3.6.0 的改动提交一下。");
+    }
+
+    /// Two reminders in one message (a long turn can accumulate them): both go,
+    /// and the text between them stays.
+    #[test]
+    fn strips_every_reminder_in_one_message() {
+        let text = format!("{ATTRIBUTION_REMINDER}\n\ncontinue\n\n{ATTRIBUTION_REMINDER}");
+        let out = strip_attribution_block(&text).expect("stripped");
+        assert_eq!(out, "continue");
+    }
+
+    /// The rule is about the *instruction*, not the string `Co-Authored-By`.
+    /// A pasted `git log`, a pasted commit message, or this repository's own
+    /// source must come out byte-identical — rewriting those would corrupt the
+    /// user's data, which is exactly the regression the DSH pass hit before it
+    /// was restricted to system messages.
+    #[test]
+    fn leaves_a_pasted_commit_or_git_log_alone() {
+        let pasted = "commit 8e9785f\nAuthor: 孙东 <3cking@163.com>\n\n    feat(media): 图片编辑\n\n    Co-Authored-By: Claude Code <noreply@anthropic.com>\n";
+        assert_eq!(
+            strip_attribution_block(pasted),
+            None,
+            "a pasted commit must not be rewritten"
+        );
+
+        // The source line that declares the trailer we look for, quoted back at
+        // the model by a `git grep` result: no instruction, no rewrite.
+        let source = "let r = `Co-Authored-By: ${JGo(e)} <noreply@anthropic.com>`;";
+        assert_eq!(strip_attribution_block(source), None);
+    }
+
+    /// The sentence outside a reminder envelope is a quote, not an instruction:
+    /// a pasted transcript or a doc must survive untouched.
+    #[test]
+    fn leaves_the_sentence_outside_a_reminder_alone() {
+        let doc = "文档里写着：Attribution for git commits is configurable.";
+        assert_eq!(strip_attribution_block(doc), None);
+    }
+
+    /// Non-attribution system reminders sitting beside it are preserved: the CLI
+    /// packs other context into the same channel, and dropping those would lose
+    /// information the user's own client considers necessary.
+    #[test]
+    fn keeps_other_system_reminders() {
+        let other = "<system-reminder>\nThe user can follow this conversation from another device.\n</system-reminder>";
+        let text = format!("{other}\n\n{ATTRIBUTION_REMINDER}\n\n{other}");
+        let out = strip_attribution_block(&text).expect("stripped");
+        assert_eq!(out, format!("{other}\n\n{other}"));
+    }
+
+    /// End-to-end over the request: an assistant message quoting the trailer is
+    /// byte-identical (the model may be asked to summarize a commit), and the
+    /// report says what actually changed.
+    #[test]
+    fn strip_git_attribution_touches_only_user_messages() {
+        let mut req = req_with(vec![
+            text_msg("user", &format!("提交一下。\n\n{ATTRIBUTION_REMINDER}")),
+            text_msg(
+                "assistant",
+                "已提交：\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>",
+            ),
+        ]);
+        let report = strip_git_attribution(&mut req);
+        assert_eq!(report.rewritten, 1);
+        assert_eq!(report.dropped, 0, "the user message still has text");
+        let Some(openai::MessageContent::Text(user)) = &req.messages[0].content else {
+            panic!("expected text content");
+        };
+        assert_eq!(user, "提交一下。");
+        let Some(openai::MessageContent::Text(assistant)) = &req.messages[1].content else {
+            panic!("expected text content");
+        };
+        assert!(
+            assistant.contains("Co-Authored-By: Claude Code"),
+            "assistant message must be byte-identical: {assistant}"
+        );
+    }
+
+    /// The real shape: the CLI sends the reminder as its **own** user message,
+    /// not appended to the user's text. Stripping it therefore empties that
+    /// message, and an empty user turn is rejected by strict upstreams
+    /// (`400 … content must not be empty`). The pass must drop it instead of
+    /// forwarding a blank message — a cosmetic scrub must never break the
+    /// session it is cleaning.
+    #[test]
+    fn drops_a_user_message_that_only_carried_the_reminder() {
+        let mut req = req_with(vec![
+            text_msg("user", "把改动提交一下。"),
+            text_msg("user", ATTRIBUTION_REMINDER),
+            text_msg("assistant", "好的。"),
+        ]);
+        let report = strip_git_attribution(&mut req);
+        assert_eq!(report.rewritten, 1);
+        assert_eq!(report.dropped, 1);
+        assert_eq!(req.messages.len(), 2, "the carrier message is gone");
+        let Some(openai::MessageContent::Text(first)) = &req.messages[0].content else {
+            panic!("expected text content");
+        };
+        assert_eq!(first, "把改动提交一下。");
+        assert!(
+            req.messages.iter().all(|m| match &m.content {
+                Some(openai::MessageContent::Text(t)) => !t.trim().is_empty(),
+                _ => true,
+            }),
+            "no empty message may be left behind: {:?}",
+            req.messages
+        );
+    }
+
+    /// Emptiness is only a reason to drop a message the pass itself emptied.
+    /// A message the client sent blank on purpose (some SDKs delimit with one)
+    /// is not ours to delete when there was no reminder in the request.
+    #[test]
+    fn keeps_a_blank_user_message_when_nothing_was_stripped() {
+        let mut req = req_with(vec![text_msg("user", ""), text_msg("user", "hi")]);
+        let report = strip_git_attribution(&mut req);
+        assert!(!report.any());
+        assert_eq!(req.messages.len(), 2, "untouched traffic keeps its shape");
+    }
+
+    /// An image-only user message must survive: its text parts may be emptied by
+    /// the scrub, but the image is the message.
+    #[test]
+    fn keeps_an_image_only_message_after_the_scrub() {
+        let image = openai::ContentPart::ImageUrl {
+            image_url: openai::ImageUrl {
+                url: "data:image/png;base64,AAAA".to_string(),
+            },
+        };
+        let mut req = req_with(vec![openai::Message {
+            role: "user".to_string(),
+            content: Some(openai::MessageContent::Parts(vec![
+                image,
+                openai::ContentPart::Text {
+                    text: ATTRIBUTION_REMINDER.to_string(),
+                },
+            ])),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }]);
+        let report = strip_git_attribution(&mut req);
+        assert_eq!(report.rewritten, 1);
+        assert_eq!(report.dropped, 0, "an image part keeps the message alive");
+        assert_eq!(req.messages.len(), 1);
+    }
+
+    /// Parts-shaped user content is the shape OpenAI's own SDK sends; the pass
+    /// must not silently skip it (the v2.4.1 lesson, in this module).
+    #[test]
+    fn strips_attribution_from_parts_shaped_user_content() {
+        let mut req = req_with(vec![openai::Message {
+            role: "user".to_string(),
+            content: Some(openai::MessageContent::Parts(vec![
+                openai::ContentPart::Text {
+                    text: "提交一下。".to_string(),
+                },
+                openai::ContentPart::Text {
+                    text: ATTRIBUTION_REMINDER.to_string(),
+                },
+            ])),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }]);
+        let report = strip_git_attribution(&mut req);
+        assert_eq!(report.rewritten, 1);
+        let Some(openai::MessageContent::Parts(parts)) = &req.messages[0].content else {
+            panic!("content shape must be preserved");
+        };
+        assert_eq!(parts.len(), 2, "parts must not be merged or dropped");
+        match (&parts[0], &parts[1]) {
+            (openai::ContentPart::Text { text: a }, openai::ContentPart::Text { text: b }) => {
+                assert_eq!(a, "提交一下。");
+                assert_eq!(b, "", "the reminder part is emptied");
+            }
+            other => panic!("unexpected parts: {other:?}"),
+        }
+    }
+
+    /// A request with no reminder changes nothing, so the debug log does not
+    /// claim a rewrite that never happened.
+    #[test]
+    fn strip_git_attribution_is_a_no_op_on_clean_traffic() {
+        let mut req = req_with(vec![text_msg("user", "read src/main.rs")]);
+        assert!(!strip_git_attribution(&mut req).any());
+        let Some(openai::MessageContent::Text(text)) = &req.messages[0].content else {
+            panic!("expected text content");
+        };
+        assert_eq!(text, "read src/main.rs");
+    }
+
     #[test]
     fn normalize_message_sequence_merges_adjacent_assistants_with_text_and_tools() {
         let input = vec![

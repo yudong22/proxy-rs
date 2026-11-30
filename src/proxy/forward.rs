@@ -103,6 +103,25 @@ pub(crate) async fn forward_request(
         tracing::debug!("Rewrote DSH system-prompt literals rejected by the gateway");
     }
 
+    // Vendor git attribution: Claude Code injects a `<system-reminder>` telling
+    // the model to end every commit message with `Co-Authored-By: Claude …`.
+    // The CLI's own `attribution` setting (the first layer) stops it being
+    // generated; this pass is the gateway-side layer, so a client that still
+    // sends the instruction — another machine, another client, an older CLI —
+    // cannot stamp the vendor's byline onto commits made through this gateway.
+    //
+    // User messages only, and only a reminder that carries the instruction:
+    // a pasted `git log` or a commit message the model is summarizing keeps its
+    // trailer byte-identical, because rewriting those would corrupt user data.
+    let attribution = pipeline::strip_git_attribution(&mut openai_req);
+    if attribution.any() {
+        tracing::debug!(
+            rewritten = attribution.rewritten,
+            dropped = attribution.dropped,
+            "Removed vendor git-attribution instruction from the request"
+        );
+    }
+
     // Stall guard: a content-policy block (WorkBuddy business code 11128) is
     // *not* a transient 5xx, and retrying with the identical fingerprinted body
     // only re-hits the same `unapproved channel` rejection. We make exactly one
