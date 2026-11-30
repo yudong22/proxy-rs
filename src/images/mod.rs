@@ -40,10 +40,12 @@
 //! |---|---|
 //! | [`model`] | which upstream model serves a request, and the catalog cache |
 //! | [`request`] | the OpenAI-shaped inbound body and its translation |
+//! | [`input`] | normalising a caller's source image into the `data:` URL the vendor takes |
 //! | [`upstream`] | the outbound call, vendor-envelope decoding, origin failover |
 //! | [`handler`] | the axum handler, identity resolution and logging |
 
 mod handler;
+mod input;
 mod model;
 mod request;
 mod upstream;

@@ -239,7 +239,13 @@ mod tests {
 pub struct ImageEditRequest {
     /// What to change about the source image(s).
     pub prompt: String,
-    /// Source image(s). Data URL, public HTTP(S) URL, or raw base64.
+    /// Source image(s): a data URL, a public HTTP(S) URL, or raw base64.
+    ///
+    /// All three are accepted *by this gateway*, but they are not equivalent on
+    /// the wire: the vendor fetches nothing, so [`super::input`] converts a URL
+    /// (or bare base64) into a `data:` URL before the request is built. Passing
+    /// a URL straight through is what produced `invoke model error` — see that
+    /// module for the measurement.
     ///
     /// A single string is accepted as well as a list, because clients differ:
     /// OpenAI's own API takes one `image` per call, while the vendor route takes

@@ -90,7 +90,6 @@ async fn post_images(app: axum::Router, body: &str) -> (StatusCode, Value) {
     (status, json)
 }
 
-
 /// POST `body` to an arbitrary route, returning `(status, parsed JSON)`.
 async fn post_to(app: axum::Router, uri: &str, body: &str) -> (StatusCode, Value) {
     let response = app
@@ -108,7 +107,10 @@ async fn post_to(app: axum::Router, uri: &str, body: &str) -> (StatusCode, Value
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body collects");
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 /// A WorkBuddy-flavoured config: this is the flavor the image route exists for.
@@ -166,7 +168,8 @@ async fn missing_credential_is_an_actionable_401() {
     let _guard = isolate_log("images-no-credential.log").await;
     // No pool entries and no static key: the handler must say so instead of
     // making an unauthenticated upstream call that would fail as a 502.
-    let (status, body) = post_images(test_router(workbuddy_config()), r#"{"prompt":"a cat"}"#).await;
+    let (status, body) =
+        post_images(test_router(workbuddy_config()), r#"{"prompt":"a cat"}"#).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{:?}", body);
     assert_eq!(body["error"]["type"], "authentication_error");
     assert!(
@@ -268,7 +271,9 @@ async fn edit_without_a_source_image_is_a_400() {
 #[tokio::test]
 async fn edit_rejects_more_than_three_source_images() {
     let _guard = isolate_log("images-edit-too-many.log").await;
-    let images: Vec<String> = (0..4).map(|i| format!("data:image/png;base64,AAA{}", i)).collect();
+    let images: Vec<String> = (0..4)
+        .map(|i| format!("data:image/png;base64,AAA{}", i))
+        .collect();
     let body = serde_json::json!({ "prompt": "x", "image": images }).to_string();
     let (status, json) = post_to(test_router(workbuddy_config()), "/v1/images/edits", &body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", json);
@@ -359,4 +364,104 @@ async fn video_task_poll_route_exists() {
         .expect("router responds");
     // Not 404: the route is registered. 401 because no credential is available.
     assert_ne!(response.status(), StatusCode::NOT_FOUND);
+}
+
+// ── Source-image normalisation ────────────────────────────────────────────
+//
+// The vendor edit route does not fetch `http(s)` URLs: measured against the live
+// upstream on 2026-11-30, the same image behind a reachable public URL answered
+// `400 {code:10000, msg:"Create image failed with error: invoke model error"}`
+// while its bytes as a `data:` URL answered 200. Forwarding the URL untouched
+// therefore turned a valid request into an error naming neither field nor cause.
+//
+// These tests pin the *decision boundary* the gateway now owns: which source
+// images are refused locally (400 with a reason) rather than sent to an upstream
+// that can only answer with an opaque failure. They use a credential-less config
+// on purpose — the SSRF and format checks run before identity resolution, so a
+// 400 here proves the request never left the process.
+
+/// An edit body with the given `image` entry.
+fn edit_body(image: &str) -> String {
+    serde_json::json!({ "prompt": "改成油画风格", "image": image }).to_string()
+}
+
+#[tokio::test]
+async fn a_loopback_source_image_is_refused_before_any_fetch() {
+    let _guard = isolate_log("images-edit-ssrf-loopback.log").await;
+    // Without the guard this would let any local caller probe the gateway's own
+    // admin surface through the image route.
+    let (status, body) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/images/edits",
+        &edit_body("http://127.0.0.1:3457/admin/ops"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("not a public address"),
+        "the refusal must say why: {message}"
+    );
+}
+
+#[tokio::test]
+async fn the_cloud_metadata_address_is_refused() {
+    let _guard = isolate_log("images-edit-ssrf-metadata.log").await;
+    let (status, body) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/images/edits",
+        &edit_body("http://169.254.169.254/latest/meta-data/iam/"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+}
+
+#[tokio::test]
+async fn a_private_range_source_image_is_refused() {
+    let _guard = isolate_log("images-edit-ssrf-private.log").await;
+    for url in [
+        "http://192.168.1.10/a.png",
+        "http://10.0.0.5/a.png",
+        "http://172.16.4.4/a.png",
+    ] {
+        let (status, body) = post_to(
+            test_router(workbuddy_config()),
+            "/v1/images/edits",
+            &edit_body(url),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}: {:?}", body);
+    }
+}
+
+#[tokio::test]
+async fn a_source_image_that_is_not_an_image_is_refused_with_advice() {
+    let _guard = isolate_log("images-edit-not-image.log").await;
+    // A data URL declaring a non-image type is the caller's mistake, and the
+    // message must name the data URL form so it is actionable.
+    let (status, body) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/images/edits",
+        &edit_body("data:text/html;base64,PGh0bWw+"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn an_unrecognisable_source_image_names_the_accepted_forms() {
+    let _guard = isolate_log("images-edit-unrecognised.log").await;
+    let (status, body) = post_to(
+        test_router(workbuddy_config()),
+        "/v1/images/edits",
+        &edit_body("definitely not an image at all"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("data URL") && message.contains("http(s) URL"),
+        "the refusal must list the accepted forms: {message}"
+    );
 }

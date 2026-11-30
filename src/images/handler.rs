@@ -515,6 +515,42 @@ pub async fn images_edits_handler(
         return reject_early(&stats, &headers, "/v1/images/edits", 400, &message).await;
     }
 
+    // Normalise every source image into the one transport the vendor accepts.
+    //
+    // This is not cosmetic: the vendor does NOT fetch `http(s)` URLs. Measured
+    // live on 2026-11-30 with the same image — `data:image/png;base64,…` returns
+    // 200, the identical bytes behind a reachable public URL return
+    // `400 {code:10000, msg:"Create image failed with error: invoke model error"}`.
+    // Forwarding the URL untouched therefore turned a valid request into an
+    // error whose message names neither the field nor the reason.
+    //
+    // Each entry is downloaded/decoded here, under the SSRF guards in
+    // [`super::input`], and the request is rebuilt from data URLs only.
+    let mut normalized = Vec::with_capacity(source_images.len());
+    for entry in &source_images {
+        match super::input::normalize_image_input(&client, entry).await {
+            Ok(image) => {
+                tracing::debug!(
+                    "source image normalised (source={}) {} chars -> {} chars",
+                    image.source.label(),
+                    entry.chars().count(),
+                    image.data_url.chars().count()
+                );
+                normalized.push(image.data_url);
+            }
+            Err(error) => {
+                // A bad source image is this request's own fault: report it as
+                // a 400 with the reason, not as an upstream failure.
+                let message = format!("source image #{}: {}", normalized.len() + 1, error);
+                gui_logs
+                    .push("WARN", format!("POST /v1/images/edits {}", message))
+                    .await;
+                return reject_early(&stats, &headers, "/v1/images/edits", 400, &message).await;
+            }
+        }
+    }
+    let source_images = normalized;
+
     let identity = resolve_image_identity(&config, &pool).await;
     if matches!(identity, ImageIdentity::None) {
         return reject_early(&stats, &headers, "/v1/images/edits", 401, NO_CREDENTIAL_MESSAGE).await;
