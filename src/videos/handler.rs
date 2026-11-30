@@ -181,25 +181,57 @@ async fn submit_handler(
     let apply_auth = crate::images::build_apply_auth(&config, &identity);
 
     let requested_model = request.model.clone();
-    let model = match requested_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        Some(name) => config
-            .model_map
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| name.to_string()),
+    let explicit = requested_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|name| {
+            config
+                .model_map
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_string())
+        });
+
+    let mut catalog = None;
+    let model = match explicit {
+        Some(name) => name,
         None => {
-            if image_driven_route || request.is_image_driven() {
-                DEFAULT_IMAGE_TO_VIDEO_MODEL.to_string()
-            } else {
-                DEFAULT_TEXT_TO_VIDEO_MODEL.to_string()
-            }
+            // No model pinned: ask the vendor what *it* considers the current
+            // default rather than trusting a constant compiled into this binary.
+            //
+            // That constant is how this proxy would silently rot the moment the
+            // vendor promotes a newer model (Kling 4.0 shipped 2026-10-15 while
+            // this catalog still lists only v3): a hardcoded default keeps
+            // pointing at whatever was current when we released, so an operator
+            // would have to upgrade the proxy to follow the vendor's own choice.
+            // Reading `defaultVideoModel` makes the vendor the authority, and the
+            // compiled constants stay only as the fallback for an unreadable
+            // catalog.
+            let fetched = upstream::fetch_catalog(&client, &config, "", &apply_auth).await;
+            let model = fetched
+                .default_model
+                .clone()
+                .unwrap_or_else(|| default_video_model(image_driven_route || request.is_image_driven()));
+            catalog = Some((fetched, model.clone()));
+            model
         }
     };
 
-    // Validate against the model's declared capability block before spending a
-    // round trip: the vendor would reject the same request, but only after the
-    // caller waited, and without saying which parameter was wrong.
-    let capability = upstream::fetch_capability(&client, &config, &model, &apply_auth).await;
+    // Validation reads the *resolved* model's capability block. When the model
+    // was pinned by the caller the catalog has not been read yet, so read it now.
+    // Exactly one extra catalog read, and only when the model was pinned: the
+    // model-less path already read the catalog to discover the vendor default,
+    // but that read was keyed on an empty id, so it cannot carry this model's
+    // capability block.
+    let capability = match catalog {
+        Some((fetched, _)) => fetched.capability,
+        None => {
+            upstream::fetch_catalog(&client, &config, &model, &apply_auth)
+                .await
+                .capability
+        }
+    };
     if let Err(reason) = request.validate(capability.as_ref()) {
         return reject(&stats, &headers, route, 400, &reason).await;
     }
@@ -412,5 +444,17 @@ mod tests {
         assert!(validate_request(&req, Some(&minimax())).is_err());
         req.reference_images = Some(vec!["x".into(); 2]);
         assert!(validate_request(&req, Some(&minimax())).is_ok());
+    }
+}
+
+/// The compiled fallback for a model-less request.
+///
+/// Only reached when the vendor catalog could not be read: the vendor's own
+/// `defaultVideoModel` is the authority otherwise (see the submit handler).
+fn default_video_model(image_driven: bool) -> String {
+    if image_driven {
+        DEFAULT_IMAGE_TO_VIDEO_MODEL.to_string()
+    } else {
+        DEFAULT_TEXT_TO_VIDEO_MODEL.to_string()
     }
 }
