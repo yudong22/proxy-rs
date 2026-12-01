@@ -17,6 +17,7 @@ let pollTimer = null;
 
 function clearPolling() {
   if (pollTimer) {
+    clearTimeout(pollTimer);
     clearInterval(pollTimer);
     pollTimer = null;
   }
@@ -50,12 +51,18 @@ export async function startDoubaoQrLogin() {
       target.innerHTML = html`<img class="wb-qr-img" alt="登录二维码" src="${res.image}">`;
     }
 
-    pollTimer = setInterval(async () => {
+    // Poll with a variable delay: 2.4s normally, backing off to 6s while the
+    // passport reports "busy" (2156) so repeated polls don't keep the account
+    // rate-limited. Implemented with setTimeout chain rather than setInterval.
+    let delay = 2400;
+    const tick = async () => {
+      if (!pollTimer) return;
       const overlay = $('#request-modal-overlay');
       if (!overlay || !overlay.classList.contains('active')) {
         clearPolling();
         return;
       }
+      delay = 2400;
       try {
         const poll = await invoke('channels_qr_poll', { id: sessionId });
         const statusEl = $('#db-qr-poll-status');
@@ -67,18 +74,28 @@ export async function startDoubaoQrLogin() {
           toast('豆包工作账号已加入', 'ok');
           await refreshAccounts();
           setTimeout(() => closeModal(), 1400);
+          return;
         } else if (poll.status === 'scanned') {
           if (statusEl) statusEl.innerHTML = html`<span class="wb-pulse-dot"></span> 已扫码，请在手机上确认...`;
+        } else if (poll.status === 'busy') {
+          // Transient passport rate-limit (2156). Keep polling, but slower —
+          // tearing the session down and re-scanning only adds more load.
+          delay = 6000;
+          if (statusEl) statusEl.innerHTML = html`<span class="wb-pulse-dot"></span> 服务繁忙，正在自动重试…`;
         } else if (poll.status === 'expired' || poll.status === 'canceled') {
           clearPolling();
           if (statusEl) statusEl.innerHTML = html`<span class="wb-qr-status-err">二维码已失效，请重新扫码</span>`;
+          return;
         }
       } catch (err) {
         clearPolling();
         const statusEl = $('#db-qr-poll-status');
         if (statusEl) statusEl.innerHTML = html`<span class="wb-qr-status-err">登录失败: ${err}</span>`;
+        return;
       }
-    }, 2400);
+      if (pollTimer) pollTimer = setTimeout(tick, delay);
+    };
+    pollTimer = setTimeout(tick, delay);
   } catch (err) {
     const target = $('#db-qr-target');
     if (target) target.innerHTML = html`<div class="wb-qr-error">生成登录二维码失败: ${err}</div>`;

@@ -88,9 +88,25 @@ pub fn qr_status(value: &str) -> &'static str {
     }
 }
 
+/// Passport errors that go away on their own. `2156 服务繁忙` is the common
+/// one: it appears when the same account/IP has been hitting the passport flow
+/// too often and rate-limits *temporarily*. The QR and session stay valid, so
+/// the right move is to back off and retry, not to tear the flow down.
+pub fn is_transient_error(code: i64) -> bool {
+    matches!(code, 2156)
+}
+
+/// Whether an error bubbled up from a busy/rate-limited passport response, so a
+/// caller can retry rather than fail. `get_json_with` bails on non-2xx HTTP
+/// (carrying the status code), and a JSON body carrying 2156 is detected by the
+/// caller before it becomes an error — this also covers the HTTP-shape case.
+fn is_busy_error(err: &anyhow::Error) -> bool {
+    let s = format!("{err:#}");
+    s.contains("error_code=2156") || s.contains("服务繁忙") || s.contains("2156")
+}
+
 /// Only follow redirects that stay on `*.doubao.com:443` over https.
-pub fn trusted_url(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
+pub fn trusted_url(url: &str) -> bool {    let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
     let host = parsed.host_str().unwrap_or("");
@@ -144,6 +160,8 @@ struct QrSession {
     jar: std::sync::Arc<reqwest::cookie::Jar>,
     /// Set once the login confirmed and the credential was built + stored.
     account_id: Option<String>,
+    /// Last transient rejection (e.g. 2156 服务繁忙) — informational only.
+    last_error: Option<String>,
 }
 
 /// Server-held QR session store (one per admin server, shared via `AdminState`).
@@ -205,6 +223,7 @@ impl QrSessions {
                     client,
                     jar,
                     account_id: None,
+                    last_error: None,
                 },
             );
         }
@@ -249,16 +268,37 @@ impl QrSessions {
         let resp = get_json_with(&client, &url, Some(&csrf)).await?;
         let data = resp.get("data").cloned().unwrap_or(Value::Null);
         // A non-zero error_code with no `status` means the poll itself was
-        // rejected (e.g. 2035 非法请求). Surface it instead of hanging on
-        // "waiting" forever — that silent mapping is what made a failed scan
-        // look like it was still waiting.
+        // rejected. Two very different cases hide here:
+        //
+        // * `2156` (服务繁忙…) and similar are *transient* rate-limit/风控
+        //   responses. The QR is still valid and the passport session still
+        //   exists; re-scanning just adds more pressure and makes it worse.
+        //   Keep the session alive, back off, and report "busy" so the UI can
+        //   keep polling instead of ending the whole flow.
+        // * everything else (e.g. `2035 非法请求`) is a hard client error that
+        //   will never resolve on retry — surface it once.
         let err_code = data.get("error_code").and_then(scalar_to_i64).unwrap_or(0);
         let has_status = data.get("status").is_some() || data.get("status_str").is_some();
         if err_code != 0 && !has_status {
             let desc = data
                 .get("description")
                 .and_then(|v| v.as_str())
-                .unwrap_or("非法请求");
+                .unwrap_or("请求被拒绝");
+            if is_transient_error(err_code) {
+                tracing::warn!(target: "doubao_qr", "check_qrconnect busy (retryable): {desc} (error_code={err_code})");
+                // Mark the poll time so the next attempt is throttled.
+                if let Ok(mut map) = self.inner.lock() {
+                    if let Some(s) = map.get_mut(id) {
+                        s.last_poll = Instant::now();
+                        s.last_error = Some(format!("{desc} (error_code={err_code})"));
+                    }
+                }
+                return Ok(json!({
+                    "status": "busy",
+                    "message": desc,
+                    "error_code": err_code,
+                }));
+            }
             bail!("豆包登录轮询被拒绝: {desc} (error_code={err_code})");
         }
         let raw = data
@@ -287,6 +327,22 @@ impl QrSessions {
                     Ok(status_json("confirmed", Some(account_id)))
                 }
                 Err(e) => {
+                    // Identity resolution (account/info, /chat scrape) can also
+                    // be rate-limited right after confirmation. If the passport
+                    // is merely busy, keep the session on "scanned" so the next
+                    // poll retries instead of forcing a fresh scan (more
+                    // scans = more 风控). Only hard failures end the session.
+                    if is_busy_error(&e) {
+                        tracing::warn!(target: "doubao_qr", "scan login finish busy (retryable): {e}");
+                        if let Ok(mut map) = self.inner.lock() {
+                            if let Some(s) = map.get_mut(id) {
+                                s.status = "scanned";
+                                s.last_poll = Instant::now();
+                                s.last_error = Some(e.to_string());
+                            }
+                        }
+                        return Ok(json!({ "status": "busy", "message": "服务繁忙，正在重试…" }));
+                    }
                     // Surface the real reason (cookie jar empty / scrape / uid) and
                     // stop re-polling, so the UI shows it once instead of looping.
                     tracing::warn!(target: "doubao_qr", "scan login finish failed: {e}");
@@ -566,9 +622,21 @@ mod tests {
         assert_eq!(qr_status("weird"), "waiting");
     }
 
+    /// 2156 (服务繁忙) is transient: keep the session and retry. It must never
+    /// be treated as a hard failure, which would force a re-scan and worsen the
+    /// rate-limit.
     #[test]
-    fn trust_only_doubao_https() {
-        assert!(trusted_url("https://www.doubao.com/x"));
+    fn busy_errors_are_retryable() {
+        assert!(is_transient_error(2156));
+        assert!(!is_transient_error(2035));
+        let busy = anyhow::anyhow!("服务繁忙，请重启客户端或重装后重试 (error_code=2156)");
+        assert!(is_busy_error(&busy));
+        let hard = anyhow::anyhow!("未取得已登录账号身份，请重新扫码");
+        assert!(!is_busy_error(&hard));
+    }
+
+    #[test]
+    fn trust_only_doubao_https() {        assert!(trusted_url("https://www.doubao.com/x"));
         assert!(trusted_url("https://doubao.com"));
         assert!(!trusted_url("http://www.doubao.com"));
         assert!(!trusted_url("https://evil.doubao.com.evil.com"));
