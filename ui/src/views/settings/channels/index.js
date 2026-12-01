@@ -96,7 +96,7 @@ async function fetchChannelModels() {
         const ratio = m.points_ratio == null ? '' : ` <small class="ratio">×${Number(m.points_ratio).toFixed(2)}</small>`;
         const badge = m.free_badge ? ` <small class="badge">${m.free_badge}</small>` : '';
         const name = m.name && m.name !== m.id ? ` <small>(${m.name})</small>` : '';
-        return html`<span class="model-chip" title="${m.id}">${raw(`${m.id}${name}${ratio}${badge}`)}</span>`;
+        return html`<span class="model-chip" role="button" tabindex="0" title="点击复制模型名" data-model="${m.id}">${raw(`${m.id}${name}${ratio}${badge}`)}</span>`;
       }).join('');
       // Build one HTML fragment and assign once. Concatenating a `raw()`
       // (Raw object) with a string stringifies it to "[object Object]".
@@ -104,11 +104,37 @@ async function fetchChannelModels() {
         ? '<div class="hint">当前无可用账号，显示内置模型清单（倍率可能不是最新）。</div>'
         : '';
       container.innerHTML = html`${raw(noteHtml + chips)}`;
+      // Chips are copyable: the id (e.g. `doubao/seed-lite-7b`) is exactly what
+      // the client / DSH / Codex config expects, so one click puts it on the
+      // clipboard.
+      container.querySelectorAll('.model-chip[data-model]').forEach(chip => {
+        chip.addEventListener('click', () => copyModelId(chip.dataset.model));
+      });
     }
   } catch (e) {
     container.innerHTML = html`<span class="hint err">拉取失败: ${e}</span>`;
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+/** Copy a model id to the clipboard, reporting via toast. */
+async function copyModelId(id) {
+  if (!id) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(id);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = id;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast(`已复制: ${id}`, 'ok');
+  } catch (e) {
+    toast('复制失败: ' + e, 'error');
   }
 }
 

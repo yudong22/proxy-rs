@@ -59,12 +59,15 @@ pub async fn apply_dsh_config(
         bail!("尚未配置 API Key，无法拉取模型列表");
     }
     let client = reqwest::Client::new();
-    let models = crate::providers::fetch_models(&client, &preset, &settings.api_key)
+    let mut models = crate::providers::fetch_models(&client, &preset, &settings.api_key)
         .await
         .map_err(|e| anyhow!("从上游 {} 拉取模型失败，未改动 DSH 配置: {e}", preset.id))?;
     if models.is_empty() {
         bail!("上游 {} 未返回任何模型，未改动 DSH 配置", preset.id);
     }
+    // Offer Doubao models too (prefixed `doubao/`) when the Doubao channel has a
+    // usable account, so DSH's picker lists both providers.
+    models.extend(crate::admin::doubao_gui_models().await);
     let base_url = format!("http://127.0.0.1:{}/v1", state.process.port());
     let dsh_models: Vec<crate::dsh_config::DshModel> =
         models.iter().map(crate::dsh_config::to_dsh_model).collect();

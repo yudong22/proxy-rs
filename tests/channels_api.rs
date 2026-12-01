@@ -124,7 +124,7 @@ async fn doubao_channel_returns_models_with_the_default_key() {
     let models = out.get("models").and_then(|m| m.as_array()).unwrap();
     assert!(!models.is_empty(), "doubao must return a model list: {out}");
     assert!(
-        models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some("person-deepseek-v4-1-flash-261017")),
+        models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some("doubao/person-deepseek-v4-1-flash-261017")),
         "the default DeepSeek key must be present: {out}"
     );
     drop(iso);

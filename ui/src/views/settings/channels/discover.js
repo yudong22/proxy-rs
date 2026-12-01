@@ -10,7 +10,10 @@ export async function loadChannelPicker() {
     const select = $('#channel-select');
     if (!select || !res?.channels) return;
     select.innerHTML = res.channels
-      .map(c => html`<option value="${c.id}">${c.display_name}</option>`)
+      .map(c => {
+        const n = c.account_count || 0;
+        return html`<option value="${c.id}">${c.display_name}${n ? ` · ${n} 个账号` : ' · 无账号'}</option>`;
+      })
       .join('');
     const hint = $('#channel-auth-hint');
     if (hint) hint.textContent = res.channels[0]?.auth_hint || '';

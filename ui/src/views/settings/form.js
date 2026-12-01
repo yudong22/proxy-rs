@@ -26,6 +26,7 @@ export function renderSettings() {
     <div class="form-group">
       <label for="setting-provider">预设服务商</label>
       <select id="setting-provider"></select>
+      <p class="hint" id="provider-pool-hint"></p>
     </div>
     ${raw(input(
       'setting-custom-url',

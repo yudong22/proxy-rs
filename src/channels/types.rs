@@ -81,6 +81,10 @@ pub struct ChannelInfo {
     pub enabled: bool,
     /// Where the scanner looks by default, for UI display.
     pub auth_hint: String,
+    /// Number of imported, enabled accounts in this channel's pool. Lets the UI
+    /// show which provider(s) actually have credentials to serve.
+    #[serde(default)]
+    pub account_count: usize,
 }
 
 /// Mask a uid the same way `workbuddy_auth` masks tokens: keep a short prefix
@@ -145,6 +149,7 @@ mod tests {
             display_name: "X".into(),
             enabled: true,
             auth_hint: "h".into(),
+            account_count: 0,
         })
         .unwrap();
         assert!(info.get("display_name").is_some());

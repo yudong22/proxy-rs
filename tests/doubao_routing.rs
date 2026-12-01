@@ -146,3 +146,92 @@ async fn chat_completions_routes_to_doubao_and_returns_text() {
     std::env::remove_var("PROXY_DOUBAO_UPSTREAM");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Even when the gateway's active provider is NOT Doubao, a `doubao/<model>`
+/// model id must route to the Doubao bridge (that is what lets Doubao models
+/// coexist with WorkBuddy). The prefix is stripped before mapping to the
+/// upstream `model_item_key`.
+#[tokio::test]
+async fn doubao_prefixed_model_routes_under_a_non_doubao_provider() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("proxy-rs-doubao-prefix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("PROXY_DATA_DIR", &dir);
+    proxy_rs::env::set_dotenv_override_for_tests(None);
+    let cred = DoubaoCredential {
+        id: DoubaoCredential::id_for("uid-prefix"),
+        label: "it".into(),
+        ms_token: "ms".into(),
+        cookies: vec![DoubaoCookie { name: "sessionid".into(), value: "sess".into(), domain: ".doubao.com".into() }],
+        uid: "uid-prefix".into(),
+        web_id: "web-prefix".into(),
+        nickname: "n".into(),
+        sec_user_id: String::new(),
+        enabled: true,
+        cooldown_until_ms: None,
+        last_error: String::new(),
+        created_at_ms: 0,
+    };
+    proxy_rs::channels::save_doubao_credentials(std::slice::from_ref(&cred)).unwrap();
+
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap = captured.clone();
+    let upstream = Router::new().route(
+        "/chat/completion",
+        post(move |req: Request<Body>| {
+            let cap = cap.clone();
+            async move {
+                let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
+                *cap.lock().unwrap() = String::from_utf8_lossy(&bytes).to_string();
+                let sse = "id: 1\nevent: STREAM_MSG_NOTIFY\ndata: {\"content\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"ok\"}}}]}}\n\n";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    std::env::set_var("PROXY_DOUBAO_UPSTREAM", format!("http://{addr}"));
+
+    // Provider is NOT doubao; the prefix alone must route.
+    let mut config = Config::default();
+    config.models_flavor = ModelsFlavor::OpenAI;
+    let config = Arc::new(config);
+    let service = ServiceController::new(false);
+    service.mark_running();
+    let app = build_app_router(
+        service,
+        Arc::new(LogBuffer::new(200)),
+        config,
+        reqwest::Client::new(),
+        StatsDb::in_memory().unwrap(),
+        metrics::install(),
+        Arc::new(CredentialPool::empty()),
+        Arc::new(proxy_rs::client_accounts::ClientAuthState::disabled()),
+    );
+
+    let body = serde_json::json!({
+        "model": "doubao/seed-lite-7b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": false,
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cap = captured.lock().unwrap();
+    // The upstream `model_item_key` is the bare key, not the prefixed id.
+    assert!(cap.contains("\"model_item_key\":\"seed-lite-7b\""), "body: {cap}");
+
+    std::env::remove_var("PROXY_DOUBAO_UPSTREAM");
+    let _ = std::fs::remove_dir_all(&dir);
+}

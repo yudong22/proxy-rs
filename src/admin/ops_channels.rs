@@ -295,9 +295,36 @@ pub async fn fetch_models(channel: &str) -> Result<Value> {
                 None => None,
             };
             let from_live = live.is_some();
-            let models = live.unwrap_or_else(doubao_models);
+            let mut models = live.unwrap_or_else(doubao_models);
+            // Present every Doubao model under a `doubao/` prefix. The gateway
+            // routes on that prefix (forward.rs), so these ids work side-by-side
+            // with WorkBuddy models in the same client; the DSH/Codex writers
+            // and the copy button all use the id as-is.
+            for m in &mut models {
+                if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                    if !id.starts_with("doubao/") {
+                        m["id"] = json!(format!("doubao/{id}"));
+                    }
+                }
+            }
             Ok(json!({ "models": models, "source": if from_live { "live" } else { "builtin" } }))
         }
+    }
+}
+
+/// Doubao's models as `GuiModel`s with `doubao/`-prefixed ids, for the DSH/Codex
+/// catalog writers so they offer Doubao models alongside WorkBuddy. Empty when
+/// there is no usable Doubao account (nothing to write).
+pub async fn doubao_gui_models() -> Vec<crate::providers::GuiModel> {
+    if channels::first_usable().is_none() {
+        return Vec::new();
+    }
+    match fetch_models("doubao").await {
+        Ok(v) => v
+            .get("models")
+            .and_then(|m| serde_json::from_value::<Vec<crate::providers::GuiModel>>(m.clone()).ok())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
     }
 }
 

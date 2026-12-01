@@ -958,12 +958,14 @@ async fn apply_codex_config(bound_port: u16) -> Result<Value> {
         bail!("尚未配置 API Key，无法拉取模型列表");
     }
     let client = reqwest::Client::new();
-    let models = crate::providers::fetch_models(&client, &preset, &settings.api_key)
+    let mut models = crate::providers::fetch_models(&client, &preset, &settings.api_key)
         .await
         .map_err(|e| anyhow!("从上游 {} 拉取模型失败: {e}", preset.id))?;
     if models.is_empty() {
         bail!("上游 {} 未返回任何模型，未改动 Codex 配置", preset.id);
     }
+    // Include Doubao models (prefixed `doubao/`) when that channel has an account.
+    models.extend(crate::admin::doubao_gui_models().await);
     let (catalog_path, config_path) = crate::codex_config::write_catalog(&models, &config_path)
         .map_err(|e| anyhow!("写入 Codex 配置失败: {e}"))?;
     // Wire the provider and its key too. The catalog only fixes the *picker*;

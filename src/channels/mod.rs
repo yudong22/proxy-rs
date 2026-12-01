@@ -27,18 +27,28 @@ pub use types::*;
 
 /// The two channels shown in the UI picker, in display order.
 pub fn channel_info() -> Vec<ChannelInfo> {
+    let workbuddy_count = crate::workbuddy_auth::load_credentials()
+        .iter()
+        .filter(|c| c.enabled)
+        .count();
+    let doubao_count = load_doubao_credentials()
+        .iter()
+        .filter(|c| c.enabled)
+        .count();
     vec![
         ChannelInfo {
             id: ChannelId::Workbuddy.as_str().into(),
             display_name: "WorkBuddy / CodeBuddy".into(),
             enabled: true,
             auth_hint: workbuddy::auth_hint(),
+            account_count: workbuddy_count,
         },
         ChannelInfo {
             id: ChannelId::Doubao.as_str().into(),
             display_name: "豆包工作 (Doubao Work)".into(),
             enabled: true,
             auth_hint: doubao::auth_hint(),
+            account_count: doubao_count,
         },
     ]
 }

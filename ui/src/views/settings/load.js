@@ -17,11 +17,37 @@ export async function loadProviders() {
     if (!res?.providers) return;
     const select = $('#setting-provider');
     if (!select) return;
+    // Append each channel's pool count to the matching preset label so the
+    // provider list shows which upstream actually has credentials to serve.
+    const counts = await channelCounts();
+    const labelFor = (p) => {
+      const ch = p.id === 'doubao-work' ? 'doubao' : (p.models_config_url ? 'workbuddy' : null);
+      const n = ch ? counts[ch] : undefined;
+      return n === undefined ? p.name : `${p.name} · ${n} 个账号`;
+    };
     select.innerHTML = res.providers
-      .map(p => html`<option value="${p.id}">${p.name}</option>`)
+      .map(p => html`<option value="${p.id}">${labelFor(p)}</option>`)
       .join('') + '<option value="custom">自定义服务商 (Custom)</option>';
+    const hint = $('#provider-pool-hint');
+    if (hint) {
+      const wb = counts.workbuddy || 0;
+      const db = counts.doubao || 0;
+      hint.textContent = `账号池现状：WorkBuddy ${wb} 个 · 豆包 ${db} 个。WorkBuddy 模型直接使用；豆包模型在「渠道账号管理 → 拉取可用模型」中以 doubao/ 前缀提供。`;
+    }
   } catch (err) {
     console.error('loadProviders error:', err);
+  }
+}
+
+/** Map channel id → enabled account count (from channels_list). */
+async function channelCounts() {
+  try {
+    const res = await invoke('channels_list');
+    const out = {};
+    for (const c of res?.channels || []) out[c.id] = c.account_count || 0;
+    return out;
+  } catch {
+    return {};
   }
 }
 
