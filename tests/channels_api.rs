@@ -90,6 +90,9 @@ fn doubao_store_round_trips_and_toggles() {
         cooldown_until_ms: None,
         last_error: String::new(),
         created_at_ms: 0,
+        quota_remaining: None,
+        quota_total: None,
+        last_checkin_date: String::new(),
     };
     let imported = channels::upsert_doubao(cred.clone()).unwrap();
     assert!(imported, "first upsert is an import");

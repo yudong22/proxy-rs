@@ -405,6 +405,49 @@ fn text_from_event(event: &str, data: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// POST a JSON body to a Doubao `alice` metadata endpoint for this account and
+/// return the parsed JSON. Used by quota / daily check-in, which share the same
+/// auth (cookies + csrf + query) as chat but live under `/alice/...`.
+pub async fn alice_post(
+    cred: &DoubaoCredential,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = cookie_header(cred);
+    let url = format!("{}{}?{}", upstream_base(), path, build_query(cred, &cookie));
+    let mut builder = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .header("accept", "application/json")
+        .header("content-type", "application/json")
+        .header("origin", upstream_base())
+        .header("referer", format!("{}/chat/", upstream_base()))
+        .header("agw-js-conv", "str")
+        .header("user-agent", crate::channels::doubao::DOUBAO_WORK_USER_AGENT)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(25));
+    if !csrf.is_empty() {
+        builder = builder.header("x-tt-passport-csrf-token", csrf);
+    }
+    let resp = builder.send().await.map_err(|e| format!("豆包元数据请求失败: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("豆包元数据接口 {}: {}", status.as_u16(), truncate(&text, 200)));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("元数据响应格式错误: {e}"))?;
+    // Business error code inside a 200 body.
+    if let Some(code) = v.get("code").and_then(|c| c.as_i64()) {
+        if code != 0 {
+            let msg = v.get("msg").or_else(|| v.get("message")).and_then(|m| m.as_str()).unwrap_or("");
+            return Err(format!("豆包元数据错误 {code}: {msg}"));
+        }
+    }
+    Ok(v)
+}
+
 fn blocks_text(blocks: &[serde_json::Value]) -> String {
     let mut out = String::new();
     for block in blocks {

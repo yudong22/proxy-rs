@@ -234,6 +234,9 @@ mod tests {
             cooldown_until_ms: None,
             last_error: String::new(),
             created_at_ms: 0,
+            quota_remaining: None,
+            quota_total: None,
+            last_checkin_date: String::new(),
         };
         crate::channels::save_doubao_credentials(std::slice::from_ref(&dc)).unwrap();
 

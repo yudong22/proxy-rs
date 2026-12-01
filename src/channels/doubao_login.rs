@@ -573,6 +573,9 @@ async fn finish_confirmed(
         cooldown_until_ms: None,
         last_error: String::new(),
         created_at_ms: now_ms(),
+        quota_remaining: None,
+        quota_total: None,
+        last_checkin_date: String::new(),
     })
 }
 

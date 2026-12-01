@@ -77,6 +77,9 @@ pub fn accounts(channel: &str) -> Result<Value> {
                 "enabled": c.enabled,
                 "state": if c.enabled { "ok" } else { "disabled" },
                 "last_error": c.last_error,
+                "quota_remaining": c.quota_remaining,
+                "quota_total": c.quota_total,
+                "last_checkin_date": c.last_checkin_date,
             })).collect();
             Ok(json!({ "accounts": rows }))
         }
@@ -407,9 +410,36 @@ pub struct DoubaoRefresh {
     pub ok: usize,
 }
 
-/// Probe every enabled Doubao account and persist its last_error. This is the
-/// Doubao analogue of "刷新积分" — there is no point balance, so the pool-wide
-/// refresh validates the login instead, which is what actually goes stale.
+/// Read this account's Doubao "额度" (quota): remaining and total in the
+/// current window, from `commerce/sale/subscription/quota/summary/`.
+async fn doubao_quota(cred: &channels::DoubaoCredential) -> Result<(f64, f64)> {
+    let v = crate::channels::doubao_chat::alice_post(
+        cred,
+        "/alice/commerce/sale/subscription/quota/summary/",
+        json!({}),
+    )
+    .await
+    .map_err(|e| anyhow!(e))?;
+    let data = v.get("data").cloned().unwrap_or(Value::Null);
+    let num = |x: &Value| -> Option<f64> {
+        x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+    };
+    let remaining = data.get("quota_remaining_amount").and_then(&num);
+    // Total = sum of every balance-usage window's total_amount (granted quota).
+    let total = data
+        .get("quota_blance_usage")
+        .and_then(|a| a.as_array())
+        .map(|rows| rows.iter().filter_map(|r| r.get("total_amount").and_then(&num)).sum::<f64>())
+        .filter(|t| *t > 0.0);
+    match (remaining, total) {
+        (Some(r), t) => Ok((r, t.unwrap_or(r))),
+        // The membership overview carries the same figures under entitlements.
+        _ => bail!("未读取到额度"),
+    }
+}
+
+/// Probe every enabled Doubao account: refresh its 额度 and validate the login
+/// (a live chat probe updates last_error). This is Doubao's "刷新积分/额度".
 pub async fn refresh_doubao_accounts() -> DoubaoRefresh {
     let mut items = channels::load_doubao_credentials();
     let mut total = 0usize;
@@ -436,9 +466,134 @@ pub async fn refresh_doubao_accounts() -> DoubaoRefresh {
                 }
             }
         }
+        // Quota is independent of the chat probe: read it even if chat failed
+        // (a quota read can succeed where a chat is rate-limited).
+        if let Ok((remaining, total_q)) = doubao_quota(cred).await {
+            cred.quota_remaining = Some(remaining);
+            cred.quota_total = Some(total_q);
+            changed = true;
+        }
     }
     if changed {
         let _ = channels::save_doubao_credentials(&items);
     }
     DoubaoRefresh { total, ok }
+}
+
+/// Run one account's daily 「从容开工」 sign-in.
+///
+/// Reads the campaign detail to find the `daily_signin` task; if today is
+/// already checked in returns `already`; otherwise POSTs the landing check-in.
+pub async fn doubao_checkin(id: &str) -> Result<Value> {
+    // Load fresh, then launch → campaign group code.
+    let Some(mut cred) = channels::find_doubao(id) else {
+        bail!("豆包账号不存在: {id}");
+    };
+    let launch = crate::channels::doubao_chat::alice_post(&cred, "/alice/user/launch", json!({}))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let group = launch
+        .pointer("/data/ug_campaign_info/campaign_group_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if group.is_empty() {
+        return Ok(json!({ "status": "inactive", "message": "此账号当前没有每日签到活动" }));
+    }
+    let detail = crate::channels::doubao_chat::alice_post(
+        &cred,
+        "/alice/ug/campaign/v3/detail/",
+        json!({ "campaign_group_code": group }),
+    )
+    .await
+    .map_err(|e| anyhow!(e))?;
+    // Find the daily_signin task.
+    let Some(task) = daily_signin_task(&detail) else {
+        return Ok(json!({ "status": "inactive", "message": "未找到每日签到任务" }));
+    };
+    let checked = task
+        .pointer("/daily_checkin/checked_in_today")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if checked {
+        let date = task
+            .pointer("/daily_checkin/last_checkin_date")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !date.is_empty() {
+            cred.last_checkin_date = date.to_string();
+            let mut all = channels::load_doubao_credentials();
+            if let Some(slot) = all.iter_mut().find(|c| c.id == id) {
+                slot.last_checkin_date = date.to_string();
+                let _ = channels::save_doubao_credentials(&all);
+            }
+        }
+        return Ok(json!({ "status": "already", "message": "今日已签到" }));
+    }
+    // Submit the daily landing check-in.
+    let resp = crate::channels::doubao_chat::alice_post(
+        &cred,
+        "/alice/ug/campaign/landing/checkin",
+        json!({ "scene": group, "biz_params": {} }),
+    )
+    .await
+    .map_err(|e| anyhow!(e))?;
+    let got = resp
+        .pointer("/data/checked_in")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // Refresh quota after a successful check-in.
+    if let Ok((remaining, total_q)) = doubao_quota(&cred).await {
+        let mut all = channels::load_doubao_credentials();
+        if let Some(slot) = all.iter_mut().find(|c| c.id == id) {
+            slot.quota_remaining = Some(remaining);
+            slot.quota_total = Some(total_q);
+            let _ = channels::save_doubao_credentials(&all);
+        }
+    }
+    Ok(json!({
+        "status": if got { "success" } else { "unconfirmed" },
+        "message": if got { "签到成功" } else { "已提交，结果待确认" },
+    }))
+}
+
+/// Pick the daily sign-in task out of a campaign `detail` payload. Matches on
+/// `task_kind` (newer shape) or `campaign_code` (older), both `"daily_signin"`.
+fn daily_signin_task(detail: &Value) -> Option<&Value> {
+    detail
+        .pointer("/data/tasks")
+        .and_then(|t| t.as_array())
+        .and_then(|a| {
+            a.iter().find(|t| {
+                t.get("task_kind").and_then(|v| v.as_str()) == Some("daily_signin")
+                    || t.get("campaign_code").and_then(|v| v.as_str()) == Some("daily_signin")
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_daily_signin_task() {
+        // Real shape observed from the live detail endpoint (2026-12).
+        let detail = json!({
+            "data": { "tasks": [
+                { "campaign_code": "other_task", "task_kind": "watch" },
+                { "campaign_code": "daily_signin", "task_kind": "daily_signin",
+                  "daily_checkin": { "checked_in_today": true, "last_checkin_date": "2026-12-01",
+                                     "reward": { "reward_amount": 200, "reward_type": "quota_grant" } } }
+            ]}
+        });
+        let t = daily_signin_task(&detail).expect("daily_signin task");
+        assert_eq!(t.pointer("/daily_checkin/checked_in_today").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(t.pointer("/daily_checkin/reward/reward_amount").and_then(|v| v.as_i64()), Some(200));
+    }
+
+    #[test]
+    fn no_daily_signin_task_is_none() {
+        let detail = json!({ "data": { "tasks": [{ "task_kind": "watch" }] } });
+        assert!(daily_signin_task(&detail).is_none());
+    }
 }

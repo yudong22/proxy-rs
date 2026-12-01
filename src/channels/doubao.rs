@@ -292,6 +292,9 @@ pub fn import(paths: &[String]) -> serde_json::Value {
             cooldown_until_ms: None,
             last_error: String::new(),
             created_at_ms: crate::util::unix_millis(),
+            quota_remaining: None,
+            quota_total: None,
+            last_checkin_date: String::new(),
         };
         match super::upsert_doubao(cred) {
             Ok(true) => imported += 1,

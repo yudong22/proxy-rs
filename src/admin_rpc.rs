@@ -186,6 +186,10 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
             let prompt = opt_str(&args, "prompt");
             admin::test(&channel, &id, model.as_deref(), prompt.as_deref()).await
         }
+        "channels_account_checkin" => {
+            let id = req_str(&args, "id")?;
+            admin::doubao_checkin(&id).await
+        }
         // Channel-scoped model list + connectivity probe, driven by the
         // channel picker in 渠道账号管理 (so selecting a provider fetches *
         // that* provider's models / tests its connection).

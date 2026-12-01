@@ -52,6 +52,17 @@ pub struct DoubaoCredential {
     pub last_error: String,
     #[serde(default)]
     pub created_at_ms: i64,
+    /// Doubao "额度" (quota) remaining, as reported by the commerce quota API.
+    /// `None` until refreshed. This is Doubao's analogue of WorkBuddy points.
+    #[serde(default)]
+    pub quota_remaining: Option<f64>,
+    /// Total granted quota in the current window, for a "150/200" display.
+    #[serde(default)]
+    pub quota_total: Option<f64>,
+    /// Last daily check-in date (server-local YYYY-MM-DD), for the UI to show
+    /// whether today's 「从容开工」 daily sign-in is done.
+    #[serde(default)]
+    pub last_checkin_date: String,
 }
 
 fn default_true() -> bool {

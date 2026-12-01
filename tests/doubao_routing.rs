@@ -60,6 +60,9 @@ async fn chat_completions_routes_to_doubao_and_returns_text() {
         cooldown_until_ms: None,
         last_error: String::new(),
         created_at_ms: 0,
+        quota_remaining: None,
+        quota_total: None,
+        last_checkin_date: String::new(),
     };
     proxy_rs::channels::save_doubao_credentials(std::slice::from_ref(&cred)).unwrap();
 
@@ -172,6 +175,9 @@ async fn doubao_prefixed_model_routes_under_a_non_doubao_provider() {
         cooldown_until_ms: None,
         last_error: String::new(),
         created_at_ms: 0,
+        quota_remaining: None,
+        quota_total: None,
+        last_checkin_date: String::new(),
     };
     proxy_rs::channels::save_doubao_credentials(std::slice::from_ref(&cred)).unwrap();
 
