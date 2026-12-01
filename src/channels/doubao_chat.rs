@@ -356,6 +356,27 @@ fn text_from_event(event: &str, data: &serde_json::Value) -> Option<String> {
             None
         }
         "CHUNK_DELTA" => data.get("text").and_then(|v| v.as_str()).map(str::to_string),
+        "STREAM_CHUNK" => {
+            // Incremental patches: `patch_op[]` where `patch_object == 1`
+            // (message body) and `patch_value.content_block[].text_block.text`
+            // holds the newly streamed text. Other patch objects (tss, ext,
+            // elapsed) carry no answer text.
+            let ops = data.get("patch_op")?.as_array()?;
+            let mut out = String::new();
+            for op in ops {
+                if op.get("patch_object").and_then(|v| v.as_i64()) != Some(1) {
+                    continue;
+                }
+                if let Some(blocks) = op
+                    .get("patch_value")
+                    .and_then(|p| p.get("content_block"))
+                    .and_then(|b| b.as_array())
+                {
+                    out.push_str(&blocks_text(blocks));
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
         _ => None,
     }
 }
@@ -448,13 +469,14 @@ fn parse_sse_text(raw: &str) -> Result<String, String> {
                 }
             }
             if let Some(t) = text_from_event(event, &v) {
-                if event == "FULL_MSG_NOTIFY" || event == "STREAM_MSG_NOTIFY" {
-                    // Snapshot events: the latest wins (avoids double-counting
-                    // when the same text also arrives as full-message chunks).
+                if event == "FULL_MSG_NOTIFY" {
+                    // Assistant full-message snapshot: authoritative, replaces
+                    // whatever the deltas accumulated (avoids duplication).
                     if !t.is_empty() {
                         *answer = t;
                     }
                 } else {
+                    // STREAM_CHUNK / CHUNK_DELTA are incremental; append.
                     answer.push_str(&t);
                 }
             }
@@ -548,9 +570,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_stream_msg_notify_content_block() {
-        let body = "event: STREAM_MSG_NOTIFY\ndata: {\"content\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"你好\"}}}]}}\n\n";
-        assert_eq!(parse_sse_text(body).unwrap(), "你好");
+    fn accumulates_stream_chunk_patch_ops() {
+        // The real answer arrives as STREAM_CHUNK patch_ops (patch_object 1).
+        // TTS (111) and elapsed (non-1) ops must not contribute text.
+        let body = concat!(
+            "event: STREAM_MSG_NOTIFY\ndata: {\"content\":{\"content_block\":[{\"block_type\":10091,\"content\":{\"elapsed_block\":{}}}]}}\n\n",
+            "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_object\":1,\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"你好！\"}}}]}}]}\n\n",
+            "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_object\":1,\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"有什么可以\"}}}]}}]}\n\n",
+            "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_object\":111,\"patch_value\":{\"tts_content\":\"IGNORED\"}}]}\n\n",
+            "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_object\":1,\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"帮你的吗？\"}}}]}}]}\n\n",
+        );
+        assert_eq!(parse_sse_text(body).unwrap(), "你好！有什么可以帮你的吗？");
     }
 
     #[test]

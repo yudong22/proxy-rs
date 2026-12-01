@@ -51,31 +51,58 @@ pub fn auth_hint() -> String {
     "豆包工作: 本机 DoubaoWork 用户目录的 Local Storage + Cookies（客户端无需运行）".into()
 }
 
-/// Candidate `Default` profile directories.
+/// Candidate Chromium profile directories (`Default`, `Profile 1`, …).
+///
+/// The Doubao Work client creates a new profile when the user signs into a
+/// *different* account ("添加账号"), so the currently active account may not be
+/// in `Default` at all — enumerating every profile is what makes detection
+/// follow an account switch.
 pub fn candidate_profile_dirs() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os(USER_DATA_ENV) {
         let p = PathBuf::from(dir);
         return if p.join("Default").is_dir() { vec![p.join("Default")] } else { vec![p] };
     }
-    let mut out = Vec::new();
+    let mut roots = Vec::new();
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            out.push(PathBuf::from(home).join("Library/Application Support/DoubaoWork/Default"));
+            roots.push(PathBuf::from(home).join("Library/Application Support/DoubaoWork"));
         }
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            out.push(PathBuf::from(local).join("DoubaoWork/User Data/Default"));
-            out.push(PathBuf::from(local).join("DoubaoWork/Default"));
+            roots.push(PathBuf::from(local).join("DoubaoWork/User Data"));
+            roots.push(PathBuf::from(local).join("DoubaoWork"));
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            out.push(PathBuf::from(home).join(".config/DoubaoWork/Default"));
+            roots.push(PathBuf::from(home).join(".config/DoubaoWork"));
         }
+    }
+
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            // `Default` always, plus any `Profile N` Chromium profile dir.
+            let is_profile = name == "Default" || name.starts_with("Profile ");
+            if is_profile
+                && path.join("Local Storage/leveldb").is_dir()
+                && path.join("Cookies").is_file()
+            {
+                out.push(path);
+            }
+        }
+        // Stable order: Default first, then Profile N by name.
+        out.sort_by_key(|p| {
+            let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            (n != "Default", n)
+        });
     }
     out
 }
@@ -95,13 +122,18 @@ pub fn discover() -> DiscoveryResult {
             // one usable login state.
             let storage = read_local_storage(profile);
             let cookies = read_cookies(profile);
-            let prefs = read_preferences(profile);
             count = storage.len() + usize::from(cookies.is_ok());
 
             let ms_token = storage.get("msToken").cloned().unwrap_or_default();
             let rtokens = storage.get("rtokens").cloned().unwrap_or_default();
-            let (uid, web_id) = parse_rtokens(&rtokens);
-            let (nickname, sec_user_id) = prefs;
+            let (rt_uid, web_id) = parse_rtokens(&rtokens);
+            let (nickname, sec_user_id, pref_uid) = read_preferences(profile);
+            // The account id comes from `Preferences.saman.last_user.user_id` —
+            // that is the *currently signed-in* account, and it is the only
+            // place that reflects an account switch. `rtokens`' `user_unique_id`
+            // is a device/session id (identical across profiles and accounts)
+            // and is stale after a switch, so it is never used as the identity.
+            let uid = if !pref_uid.is_empty() { pref_uid } else { rt_uid };
 
             let cookie_error = cookies.as_ref().err().cloned().unwrap_or_default();
             let cookie_list = cookies.clone().unwrap_or_default();
@@ -251,35 +283,77 @@ pub fn import(paths: &[String]) -> serde_json::Value {
 // ── Local Storage (LevelDB) ────────────────────────────────────────────
 
 /// Extract auth keys from the `https://www.doubao.com` origins in Local Storage.
+///
+/// LevelDB is append-only: switching accounts leaves the *old* accounts'
+/// `rtokens`/`msToken` records in place, and `.ldb` files are not rewritten in
+/// place, so the same key exists many times with different values. Taking the
+/// first match (in file-name order, oldest file first) pins the previous
+/// account — which is exactly the "switched account but detection still shows
+/// the old one" bug. Each record carries a write time (the `timestamp` field
+/// inside `rtokens`, or the LevelDB sequence number for `msToken`), so we keep
+/// the **newest** value per key instead.
 fn read_local_storage(profile: &Path) -> HashMap<String, String> {
     let dir = profile.join("Local Storage/leveldb");
-    let mut out = HashMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return out };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext != "ldb" && ext != "log" { continue; }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        // Two complementary passes: the structured block walk (handles
-        // Snappy-compressed data blocks) and a key-anchored scan over the raw
-        // file (handles uncompressed blocks whose record framing we cannot
-        // perfectly align). Either can yield the value; first write wins.
-        for (key, value) in leveldb_records(&bytes).into_iter().chain(anchored_scan(&bytes)) {
-            if key.contains("www.doubao.com") || key.contains("doubao.com") {
-                let name = if key.ends_with("msToken") {
-                    "msToken"
-                } else if key.ends_with("rtokens") {
-                    "rtokens"
-                } else {
-                    continue;
-                };
-                if !value.is_empty() {
-                    out.entry(name.to_string()).or_insert(value);
+    let Ok(entries) = std::fs::read_dir(dir) else { return HashMap::new() };
+    // (key) -> (sort_key, value); larger sort_key wins.
+    let mut best: HashMap<&'static str, (u128, String)> = HashMap::new();
+    // Newer files sort last; `.log` (the live WAL) sorts after every `.ldb`.
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("ldb" | "log")))
+        .collect();
+    paths.sort();
+
+    for (file_rank, path) in paths.iter().enumerate() {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let file_bias = (file_rank as u128) << 40;
+        for (pos, (key, value)) in leveldb_records(&bytes)
+            .into_iter()
+            .chain(anchored_scan(&bytes))
+            .enumerate()
+        {
+            if !(key.contains("www.doubao.com") || key.contains("doubao.com")) {
+                continue;
+            }
+            let name = if key.ends_with("msToken") {
+                "msToken"
+            } else if key.ends_with("rtokens") {
+                "rtokens"
+            } else {
+                continue;
+            };
+            if value.is_empty() {
+                continue;
+            }
+            // `rtokens` carries its own write time; `msToken` does not, so use
+            // file recency plus position within the file (later = newer).
+            let rank = if name == "rtokens" {
+                json_u128(&value, "timestamp").map(|ts| ts << 16).unwrap_or(file_bias | pos as u128)
+            } else {
+                file_bias | pos as u128
+            };
+            match best.get(name) {
+                Some((cur, _)) if *cur >= rank => {}
+                _ => {
+                    best.insert(name, (rank, value));
                 }
             }
         }
     }
-    out
+    best.into_iter().map(|(k, (_, v))| (k.to_string(), v)).collect()
+}
+
+/// Pull a numeric field out of a possibly-prefix-compressed JSON fragment.
+fn json_u128(text: &str, field: &str) -> Option<u128> {
+    let start = text.find(&format!("\"{field}\""))? + field.len() + 2;
+    let rest = &text[start..];
+    let digits: String = rest
+        .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
 }
 
 /// Key-anchored, format-tolerant scan: find `msToken` / `rtokens` in the raw
@@ -418,9 +492,6 @@ fn leveldb_records(bytes: &[u8]) -> Vec<(String, String)> {
     // Write-ahead log or plain data: scan raw bytes (catches .log files and any
     // table the block walk could not parse).
     scan_key_values(bytes, &mut out);
-    // Dedupe by key, keeping the first (plain-origin) value.
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|(k, _)| seen.insert(k.clone()));
     out
 }
 
@@ -683,18 +754,24 @@ fn decrypt_chromium_value(_blob: &[u8], _key: &[u8; 16]) -> Result<String, Strin
 
 // ── Preferences ────────────────────────────────────────────────────────
 
-fn read_preferences(profile: &Path) -> (String, String) {
+fn read_preferences(profile: &Path) -> (String, String, String) {
     let path = profile.join("Preferences");
     let Ok(text) = std::fs::read_to_string(path) else { return Default::default() };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Default::default() };
-    // `/saman/last_user` is a flattened JSON pointer key in Chromium's
-    // Preferences. Try both the flat key and a nested path.
+    // `last_user` may be stored either as a flat `"/saman/last_user"` key or
+    // nested under `saman.last_user` depending on the client version. Check
+    // both. Its `user_id` is the authoritative *current* account.
     let user = v.get("/saman/last_user")
         .or_else(|| v.pointer("/saman/last_user"));
     let Some(user) = user else { return Default::default() };
     let nickname = user.get("user_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let sec = user.get("sec_user_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    (nickname, sec)
+    let uid = user.get("user_id").map(|x| match x {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }).unwrap_or_default();
+    (nickname, sec, uid)
 }
 
 #[cfg(test)]
@@ -709,9 +786,29 @@ mod tests {
         assert_eq!(web, "7714247277279938048");
     }
 
+    /// `last_user.user_id` is the authoritative *current* account (it updates
+    /// on an account switch), and both the nested and flat Preferences shapes
+    /// must yield it. This is what makes detection follow a switch.
     #[test]
-    fn varint_handles_two_bytes() {
-        assert_eq!(read_varint(&[0x80, 0x01, 0x00], 0), Some((128, 2)));
+    fn preferences_yield_current_account_uid() {
+        let dir = std::env::temp_dir().join(format!("doubao-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nested = r#"{"saman":{"last_user":{"user_id":"2404007408050617","user_name":"new-guy","sec_user_id":"sec"}}}"#;
+        std::fs::write(dir.join("Preferences"), nested).unwrap();
+        let (nick, sec, uid) = read_preferences(&dir);
+        assert_eq!(uid, "2404007408050617");
+        assert_eq!(nick, "new-guy");
+        assert_eq!(sec, "sec");
+
+        let flat = r#"{"/saman/last_user":{"user_id":"1052648888105431","user_name":"other"}}"#;
+        std::fs::write(dir.join("Preferences"), flat).unwrap();
+        let (_, _, uid2) = read_preferences(&dir);
+        assert_eq!(uid2, "1052648888105431");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn varint_handles_two_bytes() {        assert_eq!(read_varint(&[0x80, 0x01, 0x00], 0), Some((128, 2)));
         assert_eq!(read_varint(&[0x05, 0x00], 0), Some((5, 1)));
     }
 
