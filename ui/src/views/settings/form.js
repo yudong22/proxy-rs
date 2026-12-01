@@ -280,6 +280,7 @@ export function renderSettings() {
       <select id="channel-select" class="log-input"></select>
       <button type="button" class="btn btn-small btn-primary" id="btn-channel-discover">重新检测</button>
       <button type="button" class="btn btn-small" id="btn-channel-import-all">一键导入</button>
+      <button type="button" class="btn btn-small" id="btn-channel-qr" title="用豆包 App 扫码登录并加入账号（无需桌面客户端）">📱 扫码登录</button>
       <input type="hidden" id="channel-preview-token">
     </div>
     <div class="channel-hint hint" id="channel-auth-hint"></div>

@@ -9,6 +9,7 @@ import { invoke } from '../../../core/ipc.js';
 import { toast } from '../../../components/toast.js';
 import { loadChannelPicker, renderDetected, renderAccounts } from './discover.js';
 import { initAccountActions } from './accounts.js';
+import { startDoubaoQrLogin } from './qr-login.js';
 
 export async function initChannels() {
   initButtons();
@@ -17,6 +18,9 @@ export async function initChannels() {
 }
 
 function initButtons() {
+  $('#btn-channel-qr')?.addEventListener('click', () => {
+    void startDoubaoQrLogin();
+  });
   $('#btn-channel-discover')?.addEventListener('click', async () => {
     const channel = $('#channel-select')?.value || 'workbuddy';
     const authDir = $('#channel-auth-dir')?.value.trim() || undefined;

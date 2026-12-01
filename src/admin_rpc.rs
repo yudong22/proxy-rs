@@ -186,6 +186,25 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
             let prompt = opt_str(&args, "prompt");
             admin::test(&channel, &id, model.as_deref(), prompt.as_deref()).await
         }
+        // ── Doubao scan-QR login ────────────────────────────────────────
+        "channels_qr_start" => state.doubao_qr.start().await,
+        "channels_qr_poll" => {
+            let id = req_str(&args, "id")?;
+            let out = state.doubao_qr.poll(&id).await?;
+            if out.get("status").and_then(Value::as_str) == Some("confirmed") {
+                state.pool.reload_from_store().await;
+                state
+                    .logs
+                    .push("INFO", "豆包扫码登录成功并保存账号".to_string())
+                    .await;
+            }
+            Ok(out)
+        }
+        "channels_qr_cancel" => {
+            let id = req_str(&args, "id")?;
+            state.doubao_qr.cancel(&id);
+            Ok(json!({ "ok": true }))
+        }
 
         // ── Identity pool ───────────────────────────────────────────────
         "wb_credentials_list" => admin::credentials_list(&state.pool).await,

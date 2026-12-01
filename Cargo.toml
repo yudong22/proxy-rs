@@ -29,8 +29,10 @@ tokio-util = "0.7"
 # Web framework
 axum = { version = "0.7", features = ["http2"] }
 
-# HTTP client
-reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
+# HTTP client. `cookies` enables a per-client `cookie::Jar` the Doubao QR
+# passport flow needs (cookies must persist across get_qrcode → check_qrconnect
+# → redirect → account/info → /chat on the same session client).
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "cookies"], default-features = false }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

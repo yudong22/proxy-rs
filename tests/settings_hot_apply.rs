@@ -107,6 +107,7 @@ fn state_with(logs: Arc<LogBuffer>) -> Arc<AdminState> {
         client: reqwest::Client::new(),
         desktop: true,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
+        doubao_qr: std::sync::Arc::new(Default::default()),
     })
 }
 

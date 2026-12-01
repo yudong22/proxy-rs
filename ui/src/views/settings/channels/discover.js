@@ -14,9 +14,16 @@ export async function loadChannelPicker() {
       .join('');
     const hint = $('#channel-auth-hint');
     if (hint) hint.textContent = res.channels[0]?.auth_hint || '';
+    const qrBtn = $('#btn-channel-qr');
+    // The QR login only exists for Doubao.
+    const syncQrVisibility = () => {
+      if (qrBtn) qrBtn.hidden = select.value !== 'doubao';
+    };
+    syncQrVisibility();
     select.addEventListener('change', () => {
       const current = res.channels.find(c => c.id === select.value);
       if (hint) hint.textContent = current?.auth_hint || '';
+      syncQrVisibility();
     });
   } catch (e) {
     console.error('loadChannelPicker:', e);

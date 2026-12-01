@@ -209,6 +209,7 @@ async fn main() -> Result<()> {
         // authenticates with a real token over the network.
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
+        doubao_qr: Arc::new(Default::default()),
     });
     // The REST surface and the console share one `AdminState` (and therefore one
     // session map): logging in at the console must authorise the REST calls its
