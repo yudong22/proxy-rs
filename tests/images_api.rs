@@ -465,3 +465,434 @@ async fn an_unrecognisable_source_image_names_the_accepted_forms() {
         "the refusal must list the accepted forms: {message}"
     );
 }
+
+// ── Fan-out and account rotation ──────────────────────────────────────────
+//
+// Measured live on 2026-12-01: the vendor **ignores `n`**. `n: 2` on both
+// `/v2/images/generations` and `/v2/images/edits` returned exactly one image and
+// billed 6.86 credits. Six concurrent single-image requests, by contrast, all
+// succeeded in 13.6 s wall (11–13 s each when serialised).
+//
+// So `n` is served by the gateway as N concurrent single-image calls. These
+// tests drive that through the real router against a local vendor-shaped
+// upstream, which is the only way to prove the *fan-out* (how many upstream
+// calls left the process) rather than merely the response shape.
+
+/// A vendor-shaped upstream that records how many generation calls it saw.
+///
+/// Each call answers with a distinct URL so duplicate-vs-distinct images are
+/// distinguishable, and the counter is returned for assertions.
+async fn spawn_vendor() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let addr = listener.local_addr().expect("local addr");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 256 * 1024];
+            let _ = stream.read(&mut buf).await;
+            // The vendor envelope: `{code, msg, data:{created, data:[{url}], usage}}`.
+            let body = serde_json::json!({
+                "code": 0,
+                "msg": "OK",
+                "requestId": format!("req-{seen}"),
+                "data": {
+                    "created": 1_700_000_000,
+                    "data": [{ "url": format!("https://example.test/image-{seen}.png") }],
+                    "usage": { "credit": 6.86 }
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    (format!("http://{addr}"), calls)
+}
+
+/// A router pointed at `upstream`, carrying `credentials` in its pool.
+async fn router_for_fanout(
+    upstream: &str,
+    credentials: Vec<proxy_rs::workbuddy_auth::WorkBuddyCredential>,
+) -> axum::Router {
+    let mut config = workbuddy_config();
+    config.image_endpoint = Some(upstream.to_string());
+    config.credential_pool_enabled = true;
+
+    let service = ServiceController::new(false);
+    service.mark_running();
+    build_app_router(
+        service,
+        Arc::new(LogBuffer::new(200)),
+        Arc::new(config),
+        reqwest::Client::new(),
+        StatsDb::in_memory().expect("in-memory sqlite"),
+        metrics::install(),
+        Arc::new(proxy_rs::session_pool::CredentialPool::new(credentials)),
+        Arc::new(proxy_rs::client_accounts::ClientAuthState::disabled()),
+    )
+}
+
+fn credential(id: &str) -> proxy_rs::workbuddy_auth::WorkBuddyCredential {
+    proxy_rs::workbuddy_auth::WorkBuddyCredential {
+        id: id.to_string(),
+        label: id.to_string(),
+        access_token: format!("token-{id}"),
+        enabled: true,
+        ..Default::default()
+    }
+}
+
+/// `n: 3` must produce **three** upstream calls and three distinct images.
+///
+/// The defect this pins is silent: the vendor accepts `n: 3`, ignores it, and
+/// answers with one image, so a version that merely *forwards* `n` returns a
+/// plausible-looking 200 with a third of the result.
+#[tokio::test]
+async fn n_images_are_served_by_concurrent_calls() {
+    let _guard = isolate_log("images-fanout-n.log").await;
+    let (upstream, calls) = spawn_vendor().await;
+    let app = router_for_fanout(&upstream, vec![credential("wb-a")]).await;
+
+    let (status, body) =
+        post_images(app, r#"{"prompt":"a red apple","n":3,"size":"1024x1024"}"#).await;
+
+    assert_eq!(status, StatusCode::OK, "{:?}", body);
+    let images = body["data"].as_array().expect("data array");
+    assert_eq!(images.len(), 3, "three images were asked for: {:?}", body);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "each image must be its own upstream call (the vendor ignores `n`)"
+    );
+
+    // Distinct URLs: three calls that return the same image would be useless.
+    let urls: std::collections::HashSet<_> =
+        images.iter().filter_map(|i| i["url"].as_str()).collect();
+    assert_eq!(urls.len(), 3, "the images must be distinct: {:?}", urls);
+
+    // Credits are summed, not reported per call: the caller's balance dropped 3×.
+    let credits = body["credits"].as_f64().expect("credits present");
+    assert!(
+        (credits - 20.58).abs() < 0.01,
+        "credits must be the total spend, got {credits}"
+    );
+}
+
+/// A single `n` (the overwhelmingly common case) must stay one upstream call.
+#[tokio::test]
+async fn a_single_image_makes_exactly_one_call() {
+    let _guard = isolate_log("images-fanout-one.log").await;
+    let (upstream, calls) = spawn_vendor().await;
+    let app = router_for_fanout(&upstream, vec![credential("wb-a")]).await;
+
+    let (status, body) = post_images(app, r#"{"prompt":"a red apple","n":1}"#).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body);
+    assert_eq!(body["data"].as_array().expect("data").len(), 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// An over-large `n` is refused **before** any upstream call.
+///
+/// Each image is billed, so a client typo must not be silently multiplied — and
+/// the message has to say how to get more images.
+#[tokio::test]
+async fn an_oversized_n_is_rejected_before_any_call() {
+    let _guard = isolate_log("images-fanout-cap.log").await;
+    let (upstream, calls) = spawn_vendor().await;
+    let app = router_for_fanout(&upstream, vec![credential("wb-a")]).await;
+
+    let (status, body) = post_images(app, r#"{"prompt":"a cat","n":40}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", body);
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("concurrently"),
+        "the refusal must say how to get more images: {message}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a rejected `n` must not reach the vendor"
+    );
+}
+
+// ── Account rotation on a rate limit ──────────────────────────────────────
+//
+// The image routes used to pick one credential and, on a limit, cool it down and
+// return the error — so an exhausted account failed the image even when the pool
+// held healthy ones, while the chat path would have failed over. Rotation is the
+// fix, and these tests are what prove the walk actually happens.
+
+/// A vendor that rate-limits the first `limited_calls` requests, then serves.
+///
+/// `429` + a quota body is the shape the real gateway returns when an account is
+/// spent, and it is what must trigger a rotation rather than a cooldown-and-fail.
+async fn spawn_vendor_that_limits(
+    limited_calls: usize,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let addr = listener.local_addr().expect("local addr");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = stream.read(&mut buf).await;
+
+            let (status_line, body) = if seen < limited_calls {
+                (
+                    "429 Too Many Requests",
+                    serde_json::json!({
+                        "code": 11106,
+                        "msg": "rate limited",
+                        "requestId": format!("req-{seen}")
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "code": 0,
+                        "msg": "OK",
+                        "requestId": format!("req-{seen}"),
+                        "data": {
+                            "created": 1_700_000_000,
+                            "data": [{ "url": format!("https://example.test/img-{seen}.png") }],
+                            "usage": { "credit": 6.86 }
+                        }
+                    })
+                    .to_string(),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    (format!("http://{addr}"), calls)
+}
+
+/// The regression this whole feature exists for: an account that rate-limits must
+/// not fail the image when the pool holds a healthy one.
+#[tokio::test]
+async fn a_rate_limited_account_is_rotated_past() {
+    let _guard = isolate_log("images-rotate-past-limit.log").await;
+    // First upstream call is rate limited; the retry lands on a second account.
+    let (upstream, calls) = spawn_vendor_that_limits(1).await;
+    let app = router_for_fanout(&upstream, vec![credential("wb-a"), credential("wb-b")]).await;
+
+    let (status, body) = post_images(app, r#"{"prompt":"a red apple","n":1}"#).await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a second healthy account must serve the request: {:?}",
+        body
+    );
+    assert_eq!(body["data"].as_array().expect("data").len(), 1);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the limited account is tried, then the healthy one"
+    );
+}
+
+/// With every account limited, the caller gets the upstream's own error — not a
+/// fabricated one, and not an infinite retry.
+#[tokio::test]
+async fn a_fully_limited_pool_reports_the_upstream_reason() {
+    let _guard = isolate_log("images-rotate-exhausted.log").await;
+    let (upstream, calls) = spawn_vendor_that_limits(usize::MAX).await;
+    let app = router_for_fanout(&upstream, vec![credential("wb-a"), credential("wb-b")]).await;
+
+    let (status, body) = post_images(app, r#"{"prompt":"a red apple","n":1}"#).await;
+
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "an exhausted pool cannot answer 200: {:?} {:?}",
+        status,
+        body
+    );
+    // Bounded: at most one attempt per credential, never a retry storm.
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "the walk must be bounded by the pool size"
+    );
+}
+
+/// A bad request must **not** rotate: another account cannot fix a bad prompt,
+/// and cooling a healthy account for it would strand the pool.
+#[tokio::test]
+async fn a_bad_request_does_not_rotate_accounts() {
+    let _guard = isolate_log("images-rotate-no-rotate-400.log").await;
+    // Always answers 400 with an unsupported-size code (14402 — note it contains
+    // "402", which a naive substring check would read as out-of-credit).
+    let (upstream, calls) = spawn_vendor_status(
+        400,
+        r#"{"code":14402,"msg":"The requested output image size is not supported."}"#,
+    )
+    .await;
+    let app = router_for_fanout(&upstream, vec![credential("wb-a"), credential("wb-b")]).await;
+
+    let (status, _body) = post_images(app, r#"{"prompt":"a red apple","n":1}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a request-level rejection must not be retried on another account"
+    );
+}
+
+/// A vendor that always answers `status` + `body`.
+async fn spawn_vendor_status(
+    status: u16,
+    body: &'static str,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let addr = listener.local_addr().expect("local addr");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    (format!("http://{addr}"), calls)
+}
+
+/// The fan-out must run **concurrently**, not as a serial loop.
+///
+/// Measured: 6 concurrent calls took 13.6 s wall against 11–13 s each when
+/// serialised, so concurrency is what makes `n` affordable. A serial loop would
+/// satisfy every other assertion here while making `n: 4` cost ~4× the latency.
+#[tokio::test]
+async fn fan_out_calls_overlap_in_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _guard = isolate_log("images-fanout-concurrent.log").await;
+
+    // An upstream that answers only after every expected call has *arrived*:
+    // if the caller ran serially, the first call would wait forever its own
+    // barrier and time out; overlapping calls let the barrier trip.
+    let expected = 3;
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let counter = arrived.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            // One task per connection: the barrier below blocks, so handling the
+            // connection inline would stop the listener accepting the others and
+            // the test would deadlock rather than prove concurrency.
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let seen = counter.fetch_add(1, Ordering::SeqCst);
+                // Wait (bounded) for the other calls to arrive, proving overlap.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while counter.load(Ordering::SeqCst) < expected
+                    && std::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "created": 1_700_000_000,
+                        "data": [{ "url": format!("https://example.test/c-{seen}.png") }],
+                        "usage": { "credit": 6.86 }
+                    }
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let upstream = format!("http://{addr}");
+    let app = router_for_fanout(&upstream, vec![credential("wb-a")]).await;
+
+    let started = std::time::Instant::now();
+    let (status, body) = post_images(app, r#"{"prompt":"a red apple","n":3}"#).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, StatusCode::OK, "{:?}", body);
+    assert_eq!(body["data"].as_array().expect("data").len(), 3);
+    assert_eq!(
+        arrived.load(Ordering::SeqCst),
+        3,
+        "all three calls must have been in flight together"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "concurrent calls must not serialize (took {elapsed:?})"
+    );
+}

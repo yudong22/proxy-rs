@@ -1,7 +1,6 @@
 //! The `POST /v1/images/generations` handler.
 
 use super::request::{ImageGenerationRequest, ImageGenerationResponse};
-use super::upstream::generate;
 use crate::config::Config;
 use crate::error::ProxyResult;
 use crate::settings::LogBuffer;
@@ -97,24 +96,30 @@ pub async fn images_generations_handler(
         return reject_early(&stats, &headers, "/v1/images/generations", 400, &message).await;
     }
 
+    // `n` is checked here, before any upstream call, because the vendor silently
+    // ignores it: forwarding `n: 9` would bill up to nine generations and return
+    // whatever the vendor felt like. See `rotate` for the measurements.
+    if let Some(n) = request.n {
+        if n > super::rotate::MAX_IMAGES_PER_REQUEST {
+            let message = format!(
+                "`n` is {}; this gateway serves at most {} images per request \
+                 (send several requests concurrently for more)",
+                n,
+                super::rotate::MAX_IMAGES_PER_REQUEST
+            );
+            gui_logs
+                .push("WARN", format!("POST /v1/images/generations rejected: {}", message))
+                .await;
+            return reject_early(&stats, &headers, "/v1/images/generations", 400, &message).await;
+        }
+    }
+
     // Resolve identity: pool first (image calls burn the same wallet as chat),
-    // then the static key. The pool is keyed by session; an image has no
-    // session, so it uses the default credential — `pick("")` is exactly what
-    // `/v1/credits` does for the same reason.
-    let identity = if config.credential_pool_enabled && pool.is_enabled().await {
-        match pool.pick("").await {
-            Some(credential) => ImageIdentity::Credential(credential),
-            None => match config.api_key.clone() {
-                Some(key) => ImageIdentity::StaticKey(key),
-                None => ImageIdentity::None,
-            },
-        }
-    } else {
-        match config.api_key.clone() {
-            Some(key) => ImageIdentity::StaticKey(key),
-            None => ImageIdentity::None,
-        }
-    };
+    // then the static key. An image has no session, so this uses the default
+    // credential — `pick("")` is exactly what `/v1/credits` does for the same
+    // reason. The rotation loop re-resolves per attempt; doing it here as well is
+    // what answers the actionable 401 before any upstream call.
+    let identity = resolve_image_identity(&config, &pool).await;
 
     if matches!(identity, ImageIdentity::None) {
         return reject_early(
@@ -122,7 +127,7 @@ pub async fn images_generations_handler(
             &headers,
             "/v1/images/generations",
             401,
-            "no upstream credential available: import a WorkBuddy login state or set UPSTREAM_API_KEY",
+            NO_CREDENTIAL_MESSAGE,
         )
         .await;
     }
@@ -151,26 +156,16 @@ pub async fn images_generations_handler(
         )
         .await;
 
-    // Auth headers are built with the same function the chat routes use, so an
-    // image request cannot drift away from the chat identity rules.
-    let (api_key, credential): (Option<String>, Option<_>) = match &identity {
-        ImageIdentity::Credential(credential) => {
-            (Some(credential.bearer().to_string()), Some(credential.clone()))
-        }
-        ImageIdentity::StaticKey(key) => (Some(key.clone()), None),
-        ImageIdentity::None => (None, None),
-    };
-    let config_for_auth = config.clone();
-    let apply_auth = move |req: reqwest::RequestBuilder| {
-        crate::proxy::apply_upstream_auth(
-            req,
-            &config_for_auth,
-            &api_key,
-            credential.as_ref(),
-        )
-    };
+    // Auth headers are no longer built here: `rotate::generate_many` picks an
+    // identity per attempt (so a rate-limited account can be stepped over) and
+    // reuses the same `build_apply_auth` helper for each. Resolving an identity
+    // above is still what lets this handler answer the actionable 401 before any
+    // upstream call, and name the account in the request log.
 
-    let result = generate(&client, &config, &request, &model, apply_auth).await;
+    let (result, trace) = super::rotate::generate_many(
+        &client, &config, &pool, &gui_logs, &request, &model,
+    )
+    .await;
     let elapsed = started.elapsed();
     let duration_ms = elapsed.as_millis() as i64;
 
@@ -205,14 +200,11 @@ pub async fn images_generations_handler(
             Ok(Json(response).into_response())
         }
         Err(error) => {
-            // An image call that failed on a rate limit must cool the credential
-            // down, otherwise the next chat request keeps retrying it. Only the
-            // pool-managed credential has a cooldown to mark.
-            if let ImageIdentity::Credential(credential) = &identity {
-                if is_rate_limited(&error) {
-                    pool.mark_limited(&credential.id, cooldown_ms()).await;
-                }
-            }
+            // The credential cooldown already happened inside the rotation loop,
+            // on the account that actually failed — repeating it here would cool
+            // whatever identity this handler happened to resolve, which is not
+            // necessarily the one that was rejected.
+            log_rotation(&gui_logs, "/v1/images/generations", &trace).await;
             gui_logs
                 .push("ERROR", format!("POST /v1/images/generations failed: {}", error))
                 .await;
@@ -226,25 +218,33 @@ pub async fn images_generations_handler(
 /// Same predicate as the chat/image paths: a quota signal cools the credential,
 /// a plain 400 does not.
 pub(crate) fn is_rate_limited_public(error: &crate::error::ProxyError) -> bool {
-    is_rate_limited(error)
+    super::rotate::is_rate_limited(error)
 }
 
-/// Whether a failure should cool the credential down.
+/// Log how many accounts an image call had to walk past.
 ///
-/// Only rate-limit / quota shapes qualify: a 400 (bad prompt) says nothing about
-/// the account, and cooling it down would strand a healthy identity.
-pub(crate) fn is_rate_limited(error: &crate::error::ProxyError) -> bool {
-    let text = error.to_string();
-    text.contains("429")
-        || text.contains("402")
-        || text.contains("quota")
-        || text.contains("14401")
-        || text.contains("rate limit")
-}
-
-/// Cooldown applied after a rate limit, matching the chat path's default.
-fn cooldown_ms() -> i64 {
-    Duration::from_secs(60).as_millis() as i64
+/// Only emitted when rotation actually happened: a normal single-account call
+/// says nothing here, so the line's presence is itself the signal that something
+/// was rate limited.
+async fn log_rotation(logs: &Arc<LogBuffer>, route: &str, trace: &super::rotate::RotationTrace) {
+    if trace.switched.is_empty() {
+        return;
+    }
+    logs.push(
+        "WARN",
+        format!(
+            "POST {} tried {} account(s) after rate limits: {}{}",
+            route,
+            trace.attempts,
+            trace.switched.join(" -> "),
+            if trace.exhausted {
+                " (pool exhausted)"
+            } else {
+                ""
+            }
+        ),
+    )
+    .await;
 }
 
 async fn log_success(
@@ -293,24 +293,18 @@ pub struct ImageRouteState {
 
 #[cfg(test)]
 mod tests {
+    // The rate-limit / rotation predicates now live in [`super::rotate`] and are
+    // tested there, next to the code that acts on them: a test that only proves
+    // `is_rate_limited(429)` without checking that a *400 is not cooled* would
+    // pass even if every account were sidelined on a bad prompt.
     use super::*;
 
     #[test]
-    fn rate_limit_detection_ignores_plain_400() {
-        let bad_request = crate::error::ProxyError::UpstreamRejected {
-            status: 400,
-            body: "{}".to_string(),
-            message: "bad prompt".to_string(),
-        };
-        assert!(!is_rate_limited(&bad_request));
-    }
-
-    #[test]
-    fn rate_limit_detection_catches_429_and_quota() {
-        for text in ["upstream returned 429", "quota exhausted", "rate limit hit"] {
-            let error = crate::error::ProxyError::Upstream(text.to_string());
-            assert!(is_rate_limited(&error), "{}", text);
-        }
+    fn no_credential_message_names_both_ways_to_fix_it() {
+        // The 401 body is the only thing a caller sees, so it must say what to
+        // do rather than just that something is missing.
+        assert!(NO_CREDENTIAL_MESSAGE.contains("login state"));
+        assert!(NO_CREDENTIAL_MESSAGE.contains("UPSTREAM_API_KEY"));
     }
 }
 
@@ -515,6 +509,23 @@ pub async fn images_edits_handler(
         return reject_early(&stats, &headers, "/v1/images/edits", 400, &message).await;
     }
 
+    // Same `n` guard as generation: the vendor ignores the field, so an
+    // unchecked one would be billed and not delivered.
+    if let Some(n) = request.n {
+        if n > super::rotate::MAX_IMAGES_PER_REQUEST {
+            let message = format!(
+                "`n` is {}; this gateway serves at most {} images per request \
+                 (send several requests concurrently for more)",
+                n,
+                super::rotate::MAX_IMAGES_PER_REQUEST
+            );
+            gui_logs
+                .push("WARN", format!("POST /v1/images/edits rejected: {}", message))
+                .await;
+            return reject_early(&stats, &headers, "/v1/images/edits", 400, &message).await;
+        }
+    }
+
     // Normalise every source image into the one transport the vendor accepts.
     //
     // This is not cosmetic: the vendor does NOT fetch `http(s)` URLs. Measured
@@ -581,7 +592,9 @@ pub async fn images_edits_handler(
         )
         .await;
 
-    let apply_auth = build_apply_auth(&config, &identity);
+    // Auth is applied per attempt inside the rotation loop, which reuses the same
+    // `build_apply_auth` helper; resolving an identity here is what answers the
+    // actionable 401 before any upstream call.
 
     // Restore the normalised image list so every accepted spelling reaches the
     // vendor in one shape.
@@ -590,7 +603,10 @@ pub async fn images_edits_handler(
         request.image = Some(super::request::ImageInput::Many(source_images.clone()));
     }
 
-    let result = super::upstream::edit(&client, &config, &request, &model, apply_auth).await;
+    let (result, trace) = super::rotate::edit_many(
+        &client, &config, &pool, &gui_logs, &request, &model,
+    )
+    .await;
     let elapsed = started.elapsed();
     let duration_ms = elapsed.as_millis() as i64;
 
@@ -620,11 +636,9 @@ pub async fn images_edits_handler(
             Ok(Json(response).into_response())
         }
         Err(error) => {
-            if let ImageIdentity::Credential(credential) = &identity {
-                if is_rate_limited(&error) {
-                    pool.mark_limited(&credential.id, cooldown_ms()).await;
-                }
-            }
+            // The cooldown already happened inside the rotation loop, on the
+            // account that actually failed.
+            log_rotation(&gui_logs, "/v1/images/edits", &trace).await;
             gui_logs
                 .push("ERROR", format!("POST /v1/images/edits failed: {}", error))
                 .await;

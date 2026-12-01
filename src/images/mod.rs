@@ -18,7 +18,9 @@
 //! * **Account pool semantics.** Image calls burn the *same* wallet as chat, so
 //!   they go through [`crate::session_pool::CredentialPool::pick`] and mark
 //!   rate-limited credentials the same way. An image that 429s must not keep
-//!   hammering an exhausted account.
+//!   hammering an exhausted account. Rotation across accounts on a limit is
+//!   [`rotate`]'s job — see that module for why the vendor forces a fan-out for
+//!   `n > 1` and which failures are worth another account.
 //! * **Origin failover.** `www.codebuddy.cn`, `copilot.tencent.com` and
 //!   `www.workbuddy.cn` all serve this route; only `5xx`/network failures move
 //!   to the next origin, because a 4xx is the request's own fault.
@@ -42,16 +44,21 @@
 //! | [`request`] | the OpenAI-shaped inbound body and its translation |
 //! | [`input`] | normalising a caller's source image into the `data:` URL the vendor takes |
 //! | [`upstream`] | the outbound call, vendor-envelope decoding, origin failover |
+//! | [`rotate`] | fanning `n` out into concurrent calls, and rotating accounts on a limit |
 //! | [`handler`] | the axum handler, identity resolution and logging |
 
 mod handler;
 mod input;
 mod model;
 mod request;
+mod rotate;
 mod upstream;
 
 pub use handler::*;
 pub use model::*;
 pub use request::*;
+// `rotate` is deliberately not re-exported: everything in it is `pub(crate)`
+// (fan-out and rotation are internal policy), and callers inside this module use
+// `super::rotate::…` so the policy has exactly one name at each call site.
 
 
