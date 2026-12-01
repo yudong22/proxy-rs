@@ -90,6 +90,16 @@ impl DoubaoCredential {
     }
 }
 
+/// First credential that can serve a request right now (enabled, not cooling,
+/// has a token). Used by the minimal Doubao chat path; a full pool/rotation can
+/// replace this without touching callers.
+pub fn first_usable() -> Option<DoubaoCredential> {
+    let now = crate::util::unix_millis();
+    super::load_doubao_credentials()
+        .into_iter()
+        .find(|c| c.is_usable(now))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

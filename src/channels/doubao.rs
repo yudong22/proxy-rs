@@ -17,19 +17,17 @@
 //! When a key cannot be obtained (e.g. Keychain locked, non-macOS), the cookie
 //! row is reported with an honest error instead of being silently skipped.
 //!
-//! ## Live-request findings (verified 2026-12)
+//! ## Live-request findings (verified 2026-12, on this machine)
 //!
 //! The scanned cookies authenticate against `www.doubao.com` **after** the
-//! 32-byte host digest is stripped (see [`strip_host_digest`]). The chat
-//! endpoint is `POST https://www.doubao.com/samantha/chat/completion`, a Go
-//! backend that takes `messages[].content` as a **JSON-encoded string** of an
-//! `{"text": "…"}` object (an array/plain string is rejected with
-//! `cannot unmarshal … into expr.EText`). A correct request still gets
-//! `710022002 当前服务访问频繁` because the consumer web channel needs a
-//! freshly SDK-generated `msToken` + anti-bot signature per request, which the
-//! static Local Storage value does not satisfy. Routing live chat therefore
-//! needs that token generator; no public/OAuth endpoint exists (unlike
-//! WorkBuddy), and Buddy2api has no Doubao-client code to borrow.
+//! 32-byte host digest is stripped (see [`strip_host_digest`]). Chat is
+//! `POST https://www.doubao.com/chat/completion?<query>` (a proprietary SSE
+//! backend). Authentication is **identity, not a signature**: the `sessionid`
+//! cookies plus `device_id` (= `user_unique_id`) and `web_id` as query params
+//! — there is no msToken / a_bogus / PoW to compute (confirmed against the
+//! `doubaowork2api` reference). The request body is the desktop client's
+//! `content_block` + `option` structure. [`super::doubao_chat`] implements the
+//! minimal bridge and was verified to receive a real, coherent model reply.
 
 use super::{DetectedCredential, DiscoveryResult, ScannedDir};
 use crate::channels::types::mask_uid;
