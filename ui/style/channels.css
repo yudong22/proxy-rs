@@ -1,0 +1,37 @@
+/* Multi-channel account manager: scan → import → account table. */
+
+.channel-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 10px 0 6px;
+}
+.channel-toolbar select { min-width: 220px; }
+.channel-custom { margin: 8px 0; }
+.channel-custom input { width: 100%; }
+.channel-hint { margin: 4px 0 10px; }
+.channel-detected { margin-top: 10px; }
+.channel-subhead { margin: 16px 0 8px; font-size: 13px; }
+
+.channel-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.channel-table th,
+.channel-table td {
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border, #333);
+  text-align: left;
+  vertical-align: top;
+}
+.channel-table th { color: var(--muted, #888); font-weight: 600; }
+.channel-table .mono { font-family: var(--mono, monospace); font-size: 11px; }
+.channel-table .hint { opacity: .7; }
+.channel-actions { white-space: nowrap; }
+.channel-actions .btn { margin-right: 4px; }
+
+.badge.ok { color: #4caf50; }
+.badge.warn { color: #ffb74d; }
+.badge.bad { color: #ef5350; }

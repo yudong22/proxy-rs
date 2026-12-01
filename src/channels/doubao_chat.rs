@@ -1,0 +1,568 @@
+//! Minimal Doubao Work chat: one request in, one aggregated reply out.
+//!
+//! The upstream (`POST https://www.doubao.com/chat/completion?<query>`) is a
+//! proprietary SSE protocol, not OpenAI. This module bridges the narrowest
+//! useful slice: it flattens the OpenAI `messages` into one prompt, sends the
+//! `content_block` body the desktop client uses, reads the SSE stream, and
+//! returns the answer text as an [`openai::OpenAIResponse`]. The proxy then
+//! serves it through the same flavor translation every provider uses.
+//!
+//! Protocol facts (verified against the live endpoint and the
+//! `doubaowork2api` reference): identity is `sessionid` cookies + `device_id`
+//! (= `user_unique_id`) + `web_id` as query params; there is **no** anti-bot
+//! signature to compute. Only visible answer text is extracted; reasoning
+//! blocks (block_type 10040) are dropped, tools/images are not handled.
+
+use crate::channels::DoubaoCredential;
+use crate::models::openai;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// Upstream host. Overridable for testing via `PROXY_DOUBAO_UPSTREAM`.
+const DEFAULT_UPSTREAM: &str = "https://www.doubao.com";
+/// Default bot id for the desktop client's default assistant.
+const DEFAULT_BOT_ID: &str = "7338286299411103781";
+
+fn upstream_base() -> String {
+    crate::env::non_empty("PROXY_DOUBAO_UPSTREAM").unwrap_or_else(|| DEFAULT_UPSTREAM.to_string())
+}
+
+/// Flatten OpenAI messages into a single labelled prompt the model expects.
+fn render_prompt(messages: &[openai::Message]) -> String {
+    let mut out = String::new();
+    let mut system = Vec::new();
+    for m in messages {
+        let text = message_text(m);
+        match m.role.as_str() {
+            "system" | "developer" => system.push(text),
+            "assistant" => out.push_str(&format!("Assistant: {text}\n")),
+            "user" => out.push_str(&format!("User: {text}\n")),
+            "tool" => out.push_str(&format!("Tool: {text}\n")),
+            _ => out.push_str(&format!("User: {text}\n")),
+        }
+    }
+    if system.is_empty() {
+        out
+    } else {
+        format!("System instructions:\n{}\n\n{}", system.join("\n"), out)
+    }
+}
+
+fn message_text(m: &openai::Message) -> String {
+    match &m.content {
+        Some(openai::MessageContent::Text(s)) => s.clone(),
+        Some(openai::MessageContent::Parts(parts)) => parts
+            .iter()
+            .filter_map(|p| match p {
+                openai::ContentPart::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => String::new(),
+    }
+}
+
+/// Deduplicate cookies, preferring the doubao.com domains, and build one
+/// `Cookie` header value plus the CSRF token.
+fn cookie_header(cred: &DoubaoCredential) -> (String, String) {
+    let mut by: BTreeMap<String, (i32, String)> = BTreeMap::new();
+    for c in &cred.cookies {
+        if c.value.is_empty() {
+            continue;
+        }
+        let rank = if c.domain.contains("www.doubao.com") {
+            3
+        } else if c.domain.contains("doubao.com") {
+            2
+        } else {
+            1
+        };
+        let v: String = c
+            .value
+            .chars()
+            .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
+            .collect();
+        let e = by.entry(c.name.clone()).or_insert((0, String::new()));
+        if rank >= e.0 {
+            *e = (rank, v);
+        }
+    }
+    let cookie = by
+        .iter()
+        .map(|(k, (_, v))| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let csrf = by
+        .get("passport_csrf_token")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+        .or_else(|| by.get("passport_csrf_token_default").map(|(_, v)| v.clone()))
+        .unwrap_or_default();
+    (cookie, csrf)
+}
+
+/// Build the sorted query string the endpoint requires.
+fn build_query(cred: &DoubaoCredential, cookie: &str) -> String {
+    let device_id = cred.uid.clone();
+    // `fp` mirrors the client: the account fingerprint, else the s_v_web_id
+    // cookie, else a device-derived fallback.
+    let fp = cookie
+        .split("; ")
+        .find_map(|kv| kv.strip_prefix("s_v_web_id=").map(str::to_string))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("verify_{device_id}"));
+    let mut params: Vec<(String, String)> = vec![
+        ("aid".into(), "1044603".into()),
+        ("real_aid".into(), "1044603".into()),
+        ("device_id".into(), device_id.clone()),
+        ("tea_uuid".into(), device_id),
+        ("web_id".into(), cred.web_id.clone()),
+        ("device_platform".into(), "web".into()),
+        ("doubao_device_platform".into(), "desktop".into()),
+        ("language".into(), "zh".into()),
+        ("region".into(), "CN".into()),
+        ("sys_region".into(), "CN".into()),
+        ("pkg_type".into(), "release_version".into()),
+        ("version_code".into(), "20800".into()),
+        ("pc_version".into(), "2.39.7".into()),
+        ("doubao_pc_version".into(), "2.39.7".into()),
+        ("runtime".into(), "web".into()),
+        ("runtime_version".into(), "3.45.3".into()),
+        ("samantha_web".into(), "1".into()),
+        ("web_platform".into(), "desktop".into()),
+        ("use-olympus-account".into(), "1".into()),
+        ("client_platform".into(), "pc_client".into()),
+        ("chromium_version".into(), "147.0.7727.149".into()),
+        ("channel".into(), "win".into()),
+        ("fp".into(), fp),
+        ("web_tab_id".into(), random_uuid()),
+        ("tz_name".into(), "Asia/Shanghai".into()),
+    ];
+    params.sort();
+    params
+        .into_iter()
+        .map(|(k, v)| format!("{k}={}", urlencode(&v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn random_uuid() -> String {
+    let b: [u8; 16] = rand::random();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-a{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], (b[6] & 0x0f), b[7], (b[8] & 0x0f), b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Build the upstream `content_block` request body for one user turn.
+///
+/// Mirrors the desktop client's payload: the router needs
+/// `conversation_init_ext` (model selection + reasoning) and
+/// `general_task_param` or it falls back to "出了问题，请稍后重试".
+fn build_body(prompt: &str, model: &str, device_id: &str) -> serde_json::Value {
+    let model_key = map_model(model);
+    let local_message_id = format!("msg_{}", short_rand());
+    let workspace = "/tmp/doubao-workspace";
+    let effort = 4;
+    let task_param = json!({
+        "runtime_type": 2,
+        "sandbox_auth_type": 1,
+        "device_name": "Mac",
+        "folder_name": "",
+        "local_app_id": "1044603",
+        "local_device_id": device_id,
+        "workspace": workspace,
+    });
+    let general_task_param = json!({
+        "action": 0,
+        "thread_local_message_id": [local_message_id],
+        "client_option": {
+            "enable_sandbox": true,
+            "os": "Linux",
+            "shared_folder_path": [workspace],
+            "workspace": workspace,
+            "sandbox_auth_type": 1,
+        },
+        "runtime_type": 2,
+        "agent_task_param": task_param,
+        "server_do_compare": true,
+    });
+    let task_json = serde_json::to_string(&task_param).unwrap_or_default();
+    let general_json = serde_json::to_string(&general_task_param).unwrap_or_default();
+
+    json!({
+        "client_meta": {
+            "local_conversation_id": format!("local_{}", short_rand()),
+            "conversation_id": "0",
+            "bot_id": DEFAULT_BOT_ID,
+            "last_section_id": "",
+            "last_message_index": serde_json::Value::Null,
+        },
+        "messages": [{
+            "local_message_id": local_message_id,
+            "message_status": 0,
+            "content_block": [{
+                "block_type": 10000,
+                "content": {
+                    "text_block": {"text": prompt, "icon_url": "", "icon_url_dark": "", "summary": ""},
+                    "pc_event_block": ""
+                },
+                "block_id": format!("blk_{}", short_rand()),
+                "parent_id": "",
+                "meta_info": [],
+                "extra_info": {},
+                "append_fields": []
+            }]
+        }],
+        "option": {
+            "send_message_scene": "",
+            "create_time_ms": crate::util::unix_millis(),
+            "collect_id": "",
+            "is_audio": false,
+            "answer_with_suggest": false,
+            "agent_mode": 1,
+            "tts_switch": false,
+            "need_deep_think": 10001,
+            "click_clear_context": false,
+            "from_suggest": false,
+            "is_regen": false,
+            "is_replace": false,
+            "is_from_click_option": false,
+            "is_from_click_softlink": false,
+            "disable_sse_cache": false,
+            "select_text_action": "",
+            "is_select_text": false,
+            "resend_for_regen": false,
+            "scene_type": 0,
+            "unique_key": random_uuid(),
+            "start_seq": 0,
+            "need_create_conversation": true,
+            "conversation_init_option": {"project_id": "", "need_ack_conversation": true},
+            "conversation_init_ext": {
+                "agent_task_param": task_json,
+                "model_item_key": model_key,
+                "reasoning_effort": effort.to_string(),
+                "mode_id": "3",
+            },
+            "regen_query_id": [],
+            "edit_query_id": [],
+            "regen_instruction": "",
+            "no_replace_for_regen": false,
+            "message_from": 0,
+            "shared_app_name": "",
+            "shared_app_id": "",
+            "sse_recv_event_options": {"support_chunk_delta": true},
+            "support_lazy_fetch_stream": true,
+            "is_ai_playground": false,
+            "is_old_user": true,
+            "general_task_param": general_task_param,
+            "recovery_option": {
+                "is_recovery": false,
+                "req_create_time_sec": (crate::util::unix_millis() / 1000),
+                "append_sse_event_scene": 0,
+            },
+            "message_storage_type": 0,
+            "related_deleted_message_ids": {},
+            "connector_info_list": [],
+            "model_config": {"model_item_key": model_key, "reasoning_effort": effort},
+            "aggregate_params": {
+                "mention_skill_list": "[]",
+                "mention_plugin_list": "[]",
+                "mention_ext": "[{}]",
+                "conversation_mode": "",
+                "mode_id": "3",
+                "model_item_key": model_key,
+                "agent_mode": "1",
+                "reasoning_effort": effort.to_string(),
+                "provider_id": "",
+            },
+        },
+        "user_context": [],
+        "ext": {
+            "general_task_param": general_json,
+            "use_deep_think": "10001",
+            "agent_mode": "1",
+            "conversation_init_option": "{\"project_id\":\"\",\"need_ack_conversation\":true}",
+            "sub_conv_firstmet_type": "1",
+            "collection_id": "",
+            "is_finish": "1",
+            "commerce_credit_config_enable": "0",
+        }
+    })
+}
+
+/// Map a client-facing model id to a Doubao `model_item_key`. Unknown ids fall
+/// back to the default desktop model so the request still routes.
+fn map_model(model: &str) -> String {
+    let m = model.to_ascii_lowercase();
+    if m.contains("lite") || m.contains("seed-lite") {
+        "seed-lite-7b".to_string()
+    } else if m.contains("kimi") {
+        "person-kimi-k3-1-pro-261111".to_string()
+    } else {
+        // Default, and the fallback for any unrecognised name.
+        "person-deepseek-v4-1-flash-261017".to_string()
+    }
+}
+
+fn short_rand() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+/// Extract visible answer text from one parsed SSE event.
+///
+/// Returns `Some(full_text)` when the event carries a complete message snapshot
+/// (FULL_MSG_NOTIFY with the assistant's text_block), or `Some(delta)` for a
+/// CHUNK_DELTA. Reasoning blocks (10040) are ignored.
+fn text_from_event(event: &str, data: &serde_json::Value) -> Option<String> {
+    match event {
+        "STREAM_MSG_NOTIFY" => {
+            // `content.content_block[]` carries the streaming assistant text.
+            let blocks = data.get("content")?.get("content_block")?.as_array()?;
+            Some(blocks_text(blocks))
+        }
+        "FULL_MSG_NOTIFY" => {
+            let message = data.get("message")?;
+            // user_type 2 = assistant; 1 is the caller's own echo.
+            if message.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
+                return None;
+            }
+            // `content_block` (array) or `content` (JSON string) both occur.
+            if let Some(blocks) = message.get("content_block").and_then(|v| v.as_array()) {
+                return Some(blocks_text(blocks));
+            }
+            if let Some(s) = message.get("content").and_then(|v| v.as_str()) {
+                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(s) {
+                    return Some(blocks_text(&arr));
+                }
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            None
+        }
+        "CHUNK_DELTA" => data.get("text").and_then(|v| v.as_str()).map(str::to_string),
+        _ => None,
+    }
+}
+
+fn blocks_text(blocks: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        if block.get("block_type").and_then(|v| v.as_i64()) != Some(10000) {
+            continue;
+        }
+        if let Some(text) = block
+            .get("content")
+            .and_then(|c| c.get("text_block"))
+            .and_then(|t| t.get("text"))
+            .and_then(|v| v.as_str())
+        {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// Send one chat request and return the aggregated assistant reply.
+///
+/// `streaming` only affects how the caller serves the result; the upstream is
+/// always read to completion and aggregated here (the minimal bridge does not
+/// re-stream Doubao's SSE to the client).
+pub async fn chat(
+    client: &reqwest::Client,
+    cred: &DoubaoCredential,
+    req: &openai::OpenAIRequest,
+) -> Result<openai::OpenAIResponse, String> {
+    let prompt = render_prompt(&req.messages);
+    let body = build_body(&prompt, &req.model, &cred.uid);
+    let (cookie, csrf) = cookie_header(cred);
+    let url = format!(
+        "{}/chat/completion?{}",
+        upstream_base(),
+        build_query(cred, &cookie)
+    );
+
+    let mut builder = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .header("accept", "text/event-stream")
+        .header("content-type", "application/json")
+        .header("origin", upstream_base())
+        .header("referer", format!("{}/chat/", upstream_base()))
+        .header("user-agent", crate::channels::doubao::DOUBAO_WORK_USER_AGENT)
+        .header("agw-js-conv", "str")
+        .header("last-event-id", "undefined")
+        .header("x-lgw-req-sdk-type", "3")
+        .header("x-net-sdk-domain-dispatch", "1")
+        .header("x-request-id", random_uuid())
+        .header("x-ttnet-bypass-decompression", "1")
+        .header("x-flow-trace", format!("04-{}", short_rand()))
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(120));
+    if !csrf.is_empty() {
+        builder = builder.header("x-tt-passport-csrf-token", csrf);
+    }
+
+    let resp = builder.send().await.map_err(|e| format!("豆包上游请求失败: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("豆包上游 {}: {}", status.as_u16(), truncate(&text, 300)));
+    }
+
+    let text = resp.text().await.map_err(|e| format!("读取豆包响应失败: {e}"))?;
+    parse_sse_text(&text).map(|answer| build_response(&req.model, answer))
+}
+
+/// Walk an SSE body, keeping the latest full message text and applying deltas.
+fn parse_sse_text(raw: &str) -> Result<String, String> {
+    let mut answer = String::new();
+    let mut event = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let handle = |event: &str, data: &str, answer: &mut String| -> Result<(), String> {
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(());
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+            // Business error inside an event (e.g. 710022002) is a failure.
+            if let Some(code) = v.get("code").and_then(|c| c.as_i64()) {
+                if code != 0 {
+                    let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                    return Err(format!("豆包上游错误 {code}: {msg}"));
+                }
+            }
+            if let Some(t) = text_from_event(event, &v) {
+                if event == "FULL_MSG_NOTIFY" || event == "STREAM_MSG_NOTIFY" {
+                    // Snapshot events: the latest wins (avoids double-counting
+                    // when the same text also arrives as full-message chunks).
+                    if !t.is_empty() {
+                        *answer = t;
+                    }
+                } else {
+                    answer.push_str(&t);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("event:") {
+            event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        } else if line.is_empty() {
+            if !data_lines.is_empty() {
+                let data = data_lines.join("\n");
+                handle(&event, &data, &mut answer)?;
+                data_lines.clear();
+            }
+            event.clear();
+        }
+    }
+    if !data_lines.is_empty() {
+        let data = data_lines.join("\n");
+        handle(&event, &data, &mut answer)?;
+    }
+    if answer.is_empty() {
+        return Err("豆包上游未返回文本内容".into());
+    }
+    Ok(answer)
+}
+
+fn build_response(model: &str, answer: String) -> openai::OpenAIResponse {
+    openai::OpenAIResponse {
+        id: Some(format!("chatcmpl-{}", short_rand())),
+        object: Some("chat.completion".to_string()),
+        created: Some((crate::util::unix_millis() / 1000) as u64),
+        model: Some(model.to_string()),
+        choices: vec![openai::Choice {
+            index: 0,
+            message: openai::ChoiceMessage {
+                role: "assistant".to_string(),
+                content: Some(answer),
+                ..Default::default()
+            },
+            finish_reason: Some("stop".to_string()),
+            logprobs: None,
+        }],
+        usage: openai::Usage::default(),
+        system_fingerprint: None,
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let body: String = s.chars().take(max).collect();
+    if s.chars().count() > max { format!("{body}…") } else { body }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_labelled_prompt_with_system_prefix() {
+        let msgs = vec![
+            openai::Message {
+                role: "system".into(),
+                content: Some(openai::MessageContent::Text("be brief".into())),
+                reasoning_content: None, tool_calls: None, tool_call_id: None, name: None,
+            },
+            openai::Message {
+                role: "user".into(),
+                content: Some(openai::MessageContent::Text("hi".into())),
+                reasoning_content: None, tool_calls: None, tool_call_id: None, name: None,
+            },
+        ];
+        let p = render_prompt(&msgs);
+        assert!(p.starts_with("System instructions:\nbe brief"));
+        assert!(p.contains("User: hi"));
+    }
+
+    #[test]
+    fn parses_full_msg_notify_text() {
+        let body = "event: SSE_ACK\ndata: {}\n\nevent: FULL_MSG_NOTIFY\ndata: {\"message\":{\"user_type\":2,\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"pong\"}}}]}}\n\n";
+        assert_eq!(parse_sse_text(body).unwrap(), "pong");
+    }
+
+    #[test]
+    fn accumulates_chunk_deltas() {
+        let body = "event: CHUNK_DELTA\ndata: {\"text\":\"po\"}\n\nevent: CHUNK_DELTA\ndata: {\"text\":\"ng\"}\n\n";
+        assert_eq!(parse_sse_text(body).unwrap(), "pong");
+    }
+
+    #[test]
+    fn parses_stream_msg_notify_content_block() {
+        let body = "event: STREAM_MSG_NOTIFY\ndata: {\"content\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"你好\"}}}]}}\n\n";
+        assert_eq!(parse_sse_text(body).unwrap(), "你好");
+    }
+
+    #[test]
+    fn ignores_user_echo_full_msg() {
+        // user_type 1 is the caller's own echo, not the answer.
+        let body = "event: FULL_MSG_NOTIFY\ndata: {\"message\":{\"user_type\":1,\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"User: hi\"}}}]}}\n\n";
+        assert!(parse_sse_text(body).is_err());
+    }
+
+    #[test]
+    fn surfaces_business_error_code() {
+        let body = "event: X\ndata: {\"code\":710012001,\"message\":\"登录已过期\"}\n\n";
+        assert!(parse_sse_text(body).unwrap_err().contains("710012001"));
+    }
+}

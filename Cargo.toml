@@ -97,6 +97,21 @@ walkdir = "2"
 # still has to be declared to be legal.
 sha2 = "0.10"
 
+# Read-only LevelDB block reader for the Doubao Work login-state scanner
+# (`src/channels/doubao.rs`). Chromium stores `msToken` in Snappy-compressed
+# LevelDB blocks; `snap` is the pure-Rust Snappy decoder.
+snap = "1"
+# Random preview tokens for the channel import gate (`src/channels/store.rs`).
+rand = "0.9"
+# Chromium Safe Storage cookie decryption on macOS: PBKDF2-HMAC-SHA1 derives a
+# 16-byte AES key ("saltysalt", 1003 iters) and the `v10` blob is AES-128-CBC.
+# Pure Rust, consistent with the release profile's no-C-toolchain constraint.
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+hmac = "0.12"
+sha1 = "0.10"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+
 [profile.release]
 opt-level = "z"        # Optimize for size
 lto = true             # Enable Link Time Optimization

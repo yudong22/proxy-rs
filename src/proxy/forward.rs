@@ -30,6 +30,38 @@ pub(crate) async fn forward_request(
     let urls = config.chat_completions_urls();
     let mut last_err = None;
 
+    // Doubao Work is a proprietary SSE protocol, not OpenAI. When it is the
+    // active provider, bridge the already-translated request through the
+    // Doubao chat module and serve the aggregated answer like any other
+    // non-streaming upstream response. The WorkBuddy credential pool below is
+    // not involved; Doubao uses its own imported login state.
+    if config.models_flavor == crate::flavor::ModelsFlavor::Doubao {
+        let Some(cred) = crate::channels::doubao_credential::first_usable() else {
+            return Err(ProxyError::Upstream(
+                "豆包工作：没有可用的登录态，请先在「渠道账号管理」导入账号".to_string(),
+            ));
+        };
+        let resp = crate::channels::doubao_chat::chat(&client, &cred, &openai_req)
+            .await
+            .map_err(ProxyError::Upstream)?;
+        return crate::proxy::response::non_streaming_response(
+            resp,
+            flavor,
+            &openai_req.model,
+            client_model,
+            route,
+            start,
+            UpstreamTiming::default(),
+            &config,
+            stats,
+            &session,
+            &tag,
+            &overrides,
+        )
+        .await;
+    }
+
+
     // The credential chosen for THIS attempt. Starts as the pool's selection
     // (default-first, or the session's sticky replacement); the 4xx handler
     // below may fail over to a different credential and re-enter the loop.

@@ -95,6 +95,7 @@ if (builtCss.length !== 1) {
     'view-sessions-composer.css': '.sess-input-field',
     'view-sessions-transcript.css': '.sess-pre',
     'wb-pool.css': '.wb-credential-row',
+    'channels.css': '.channel-table',
     'wb-qr.css': '.wb-qr',
     'wb-report.css': '.wb-checkin-report-modal',
     // Tailwind emits only the utilities some class in `ui/src` uses, so the

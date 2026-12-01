@@ -141,6 +141,52 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
         "fetch_models" => fetch_models().await,
         "test_upstream" => test_upstream(state).await,
 
+        // ── Multi-channel account manager ─────────────────────────────
+        "channels_list" => Ok(admin::channels_json()),
+        "channels_discover" => {
+            let channel = req_str(&args, "channel")?;
+            let auth_dir = opt_str(&args, "auth_dir");
+            admin::discover(&channel, auth_dir.as_deref())
+        }
+        "channels_import" => {
+            let channel = req_str(&args, "channel")?;
+            let token = req_str(&args, "preview_token")?;
+            let paths: Vec<String> = args
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let out = admin::import(&channel, &token, &paths)?;
+            state.pool.reload_from_store().await;
+            Ok(out)
+        }
+        "channels_accounts_list" => {
+            let channel = req_str(&args, "channel")?;
+            admin::accounts(&channel)
+        }
+        "channels_account_toggle" => {
+            let channel = req_str(&args, "channel")?;
+            let id = req_str(&args, "id")?;
+            let enabled = req_bool(&args, "enabled")?;
+            let out = admin::toggle(&channel, &id, enabled)?;
+            state.pool.reload_from_store().await;
+            Ok(out)
+        }
+        "channels_account_delete" => {
+            let channel = req_str(&args, "channel")?;
+            let id = req_str(&args, "id")?;
+            let out = admin::delete(&channel, &id)?;
+            state.pool.reload_from_store().await;
+            Ok(out)
+        }
+        "channels_account_test" => {
+            let channel = req_str(&args, "channel")?;
+            let id = req_str(&args, "id")?;
+            let model = opt_str(&args, "model");
+            let prompt = opt_str(&args, "prompt");
+            admin::test(&channel, &id, model.as_deref(), prompt.as_deref()).await
+        }
+
         // ── Identity pool ───────────────────────────────────────────────
         "wb_credentials_list" => admin::credentials_list(&state.pool).await,
         "api_keys_list" => admin::api_keys_list(),

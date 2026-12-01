@@ -1,3 +1,6 @@
+// The Doubao chat body builder nests a deep `json!` literal (the desktop
+// client's `option` block); the default 128 recursion limit is too shallow.
+#![recursion_limit = "256"]
 pub mod admin;
 pub mod admin_auth;
 pub mod admin_routes;
@@ -5,6 +8,7 @@ pub mod admin_rpc;
 pub mod admin_state;
 pub mod api;
 pub mod api_token;
+pub mod channels;
 pub mod claude_config;
 pub mod claude_sessions;
 pub mod client_accounts;
@@ -15,8 +19,7 @@ pub mod console;
 pub mod credits;
 pub mod desktop_hooks;
 pub mod dsh_config;
-pub mod env;
-pub mod error;
+pub mod env;pub mod error;
 pub mod flavor;
 pub mod growth;
 pub mod growth_runner;

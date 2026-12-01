@@ -14,4 +14,8 @@ pub enum ModelsFlavor {
     /// Vendor-specific config endpoint (WorkBuddy `/v3/config`) whose models
     /// must be filtered by `agents[name=cli].models`.
     WorkBuddyConfig,
+    /// Doubao Work (豆包工作): a proprietary SSE chat protocol
+    /// (`www.doubao.com/chat/completion`), not OpenAI. Requests are bridged by
+    /// `crate::channels::doubao_chat`.
+    Doubao,
 }

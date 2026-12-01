@@ -28,6 +28,7 @@ impl ExportOutcome {
     pub fn is_empty(&self) -> bool {
         self.counts.credentials == 0
             && self.counts.api_keys == 0
+            && self.counts.doubao_credentials == 0
             && self.counts.client_accounts == 0
     }
 }
@@ -61,6 +62,7 @@ fn collect_payload() -> (BundlePayload, Vec<String>) {
         .map(normalize_credential)
         .collect();
     let api_keys = workbuddy_auth::load_api_keys();
+    let doubao_credentials = crate::channels::load_doubao_credentials();
     let client_accounts = crate::client_accounts::load_accounts();
     let prefs = workbuddy_auth::load_preferences();
 
@@ -75,6 +77,7 @@ fn collect_payload() -> (BundlePayload, Vec<String>) {
 
     if credentials.is_empty()
         && api_keys.is_empty()
+        && doubao_credentials.is_empty()
         && client_accounts.is_empty()
         && warnings.is_empty()
     {
@@ -89,6 +92,7 @@ fn collect_payload() -> (BundlePayload, Vec<String>) {
         },
         credentials,
         api_keys,
+        doubao_credentials,
         client_accounts,
     };
     (payload, warnings)
@@ -117,6 +121,7 @@ pub fn export_text(opts: &ExportOptions) -> Result<(String, ExportOutcome)> {
     let counts = BundleCounts {
         credentials: payload.credentials.len(),
         api_keys: payload.api_keys.len(),
+        doubao_credentials: payload.doubao_credentials.len(),
         client_accounts: payload.client_accounts.len(),
     };
     let checksum = payload_checksum(&payload)?;
@@ -137,6 +142,7 @@ pub fn export_text(opts: &ExportOptions) -> Result<(String, ExportOutcome)> {
         preferences: Some(payload.preferences.clone()),
         credentials: payload.credentials.clone(),
         api_keys: payload.api_keys.clone(),
+        doubao_credentials: payload.doubao_credentials.clone(),
         client_accounts: payload.client_accounts.clone(),
         kdf: None,
         cipher: None,
@@ -150,6 +156,8 @@ pub fn export_text(opts: &ExportOptions) -> Result<(String, ExportOutcome)> {
         bundle.preferences = None;
         bundle.credentials = Vec::new();
         bundle.api_keys = Vec::new();
+        // Doubao login states carry live msToken + cookies — same rule.
+        bundle.doubao_credentials = Vec::new();
         // Same rule as the two above: nothing secret may survive in the
         // envelope. The account hashes are not usable keys, but they are still
         // credential-derived material and the envelope's contract is "counts

@@ -212,6 +212,46 @@ mod tests {
         assert_eq!(prefs.daily_checkin_time, "08:30");
     }
 
+    /// Doubao Work login states travel in the same bundle: export then import
+    /// on an empty store restores them.
+    #[test]
+    fn doubao_credentials_round_trip() {
+        let _dir = TempDataDir::new("doubao-roundtrip");
+        let dc = crate::channels::DoubaoCredential {
+            id: crate::channels::DoubaoCredential::id_for("uid-xyz"),
+            label: "豆包号".into(),
+            ms_token: "ms-token".into(),
+            cookies: vec![crate::channels::DoubaoCookie {
+                name: "sid_tt".into(),
+                value: "abc".into(),
+                domain: ".doubao.com".into(),
+            }],
+            uid: "uid-xyz".into(),
+            nickname: "nick".into(),
+            sec_user_id: String::new(),
+            web_id: String::new(),
+            enabled: true,
+            cooldown_until_ms: None,
+            last_error: String::new(),
+            created_at_ms: 0,
+        };
+        crate::channels::save_doubao_credentials(std::slice::from_ref(&dc)).unwrap();
+
+        let (text, outcome) = export_text(&ExportOptions::default()).unwrap();
+        assert_eq!(outcome.counts.doubao_credentials, 1);
+
+        // Wipe, then import.
+        crate::channels::save_doubao_credentials(&[]).unwrap();
+        let preview = apply_import(&text, None, ImportMode::Merge).unwrap();
+        assert_eq!(preview.doubao_credentials_added, 1);
+
+        let restored = crate::channels::load_doubao_credentials();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, dc.id);
+        assert_eq!(restored[0].ms_token, "ms-token");
+        assert_eq!(restored[0].cookies.len(), 1);
+    }
+
     #[test]
     fn export_normalizes_machine_local_state() {
         let _dir = TempDataDir::new("normalize");
@@ -522,6 +562,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: vec![incoming],
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
 
@@ -555,6 +596,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: vec![traveling],
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
         let text = plain_bundle(&bundle);
@@ -587,6 +629,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: vec![cred("token-new", "新账号")],
             api_keys: vec![key("sk-new", "新密钥")],
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
         let preview = apply_import(&plain_bundle(&bundle), None, ImportMode::Replace).unwrap();
@@ -625,6 +668,7 @@ mod tests {
             },
             credentials: vec![cred("token-a", "工作号")],
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
         let preview = apply_import(&plain_bundle(&bundle), None, ImportMode::Merge).unwrap();
@@ -650,6 +694,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: vec![tampered],
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
 
@@ -669,6 +714,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: vec![cred("token-a", "工作号")],
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
         let mut file: BundleFile = serde_json::from_str(&plain_bundle(&bundle)).unwrap();
@@ -714,6 +760,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: vec![cred("token-a", "工作号")],
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
         let mut file: BundleFile = serde_json::from_str(&plain_bundle(&bundle)).unwrap();
@@ -809,12 +856,14 @@ mod tests {
             counts: BundleCounts {
                 credentials: payload.credentials.len(),
                 api_keys: payload.api_keys.len(),
+                doubao_credentials: payload.doubao_credentials.len(),
                 client_accounts: payload.client_accounts.len(),
             },
             checksum: Some(payload_checksum(payload).unwrap()),
             preferences: Some(payload.preferences.clone()),
             credentials: payload.credentials.clone(),
             api_keys: payload.api_keys.clone(),
+            doubao_credentials: payload.doubao_credentials.clone(),
             client_accounts: payload.client_accounts.clone(),
             kdf: None,
             cipher: None,
@@ -922,6 +971,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: vec![cred("token-a", "工作号")],
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: Vec::new(),
         };
         let mut file: BundleFile = serde_json::from_str(&plain_bundle(&payload)).unwrap();
@@ -963,6 +1013,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: Vec::new(),
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: accounts,
         };
         let preview = apply_import(&plain_bundle(&payload), None, ImportMode::Merge).unwrap();
@@ -982,6 +1033,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: Vec::new(),
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: vec![crate::client_accounts::ClientAccount {
                 id: "ca-abcdef".to_string(),
                 label: "broken".to_string(),
@@ -1009,6 +1061,7 @@ mod tests {
             preferences: BundlePreferences::default(),
             credentials: Vec::new(),
             api_keys: Vec::new(),
+            doubao_credentials: Vec::new(),
             client_accounts: vec![crate::client_accounts::ClientAccount {
                 id: crate::client_accounts::id_from_hash(&crate::client_accounts::hash_key(
                     "prs_bundled",

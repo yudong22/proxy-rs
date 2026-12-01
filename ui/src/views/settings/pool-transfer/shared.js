@@ -69,6 +69,9 @@ export function renderPreview(preview) {
         ${raw(cell('账号不变', preview.credentials_unchanged))}
         ${raw(cell('密钥新增', preview.keys_added, tone(preview.keys_added)))}
         ${raw(cell('密钥更新', preview.keys_updated, tone(preview.keys_updated)))}
+        ${preview.doubao_credentials_total
+          ? raw(cell('豆包账号新增', preview.doubao_credentials_added, tone(preview.doubao_credentials_added)))
+          : ''}
       </div>
       ${raw(preview.mode === 'replace'
         ? html`<p class="hint wb-transfer-replace-note">
