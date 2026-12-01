@@ -122,6 +122,20 @@ pub(crate) async fn forward_request(
         );
     }
 
+    // The same instruction also arrives in the `Bash` tool description, which is
+    // not a message and therefore invisible to the pass above. Leaving it is
+    // worse than leaving nothing: it *points at* the reminder that pass just
+    // deleted, so the model is told to write attribution lines with no source
+    // to copy and invents one (`Claude Opus 4.6` while running on
+    // `hy4-flash-free`). See `strip_git_attribution_from_tools` for the capture.
+    let tools_rewritten = pipeline::strip_git_attribution_from_tools(&mut openai_req);
+    if tools_rewritten > 0 {
+        tracing::debug!(
+            tools = tools_rewritten,
+            "Removed vendor git-attribution instruction from tool descriptions"
+        );
+    }
+
     // Stall guard: a content-policy block (WorkBuddy business code 11128) is
     // *not* a transient 5xx, and retrying with the identical fingerprinted body
     // only re-hits the same `unapproved channel` rejection. We make exactly one

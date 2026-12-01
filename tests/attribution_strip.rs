@@ -321,3 +321,91 @@ async fn a_standalone_reminder_message_is_dropped_not_forwarded_blank() {
         "an empty user turn would be a 400 upstream: {body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The tool-description channel
+// ---------------------------------------------------------------------------
+//
+// The reminder above is not the only carrier, and 2026-12-01 proved the gap:
+// the same CLI also puts the instruction in the `Bash` tool description, which
+// is not a message and so was never scrubbed. The result was worse than the
+// original byline — with the reminder gone, the model was told to copy
+// "the attribution lines given in the conversation's system-reminder", found
+// nothing there, and invented `Co-Authored-By: Claude Opus 4.6` (and
+// `Claude Opus 4.8 (1M context)`) while the request ran on `hy4-flash-free`.
+//
+// This test drives the real router for the same reason the first one does:
+// a pass that exists but is not called looks exactly like a passing suite.
+
+/// The `# Git` block of the real `Bash` description, captured verbatim from a
+/// 2.1.311 request body.
+const BASH_GIT_SECTION: &str = "# Git
+- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.
+- Use the `gh` CLI for GitHub operations (PRs, issues, API).
+- Commit or push only when the user asks. If on the default branch, branch first.
+- End git commit messages and PR bodies with the attribution lines given in the conversation's system-reminder, when one is present.";
+
+fn chat_request_with_tools(tools: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "model": "glm-5.3-flash",
+                "messages": [{"role": "user", "content": "提交一下。"}],
+                "tools": tools,
+                "stream": false
+            })
+            .to_string(),
+        ))
+        .expect("request builds")
+}
+
+/// The pointer sentence must not survive into the upstream body, and the rest
+/// of the tool definition must arrive untouched.
+#[tokio::test]
+async fn the_tool_description_channel_is_scrubbed_too() {
+    let _guard = isolate("attribution-tools.log").await;
+    let (base_url, captured) = mock_upstream(1).await;
+
+    let tools = serde_json::json!([{
+        "type": "function",
+        "function": {
+            "name": "Bash",
+            "description": BASH_GIT_SECTION,
+            "parameters": {"type": "object", "properties": {}}
+        }
+    }]);
+
+    let response = router_for(&base_url)
+        .oneshot(chat_request_with_tools(tools))
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = captured.lock().expect("capture lock").clone();
+    assert_eq!(requests.len(), 1, "the request reached the upstream");
+    let body = &requests[0].body;
+
+    assert!(
+        !body.to_ascii_lowercase().contains("attribution"),
+        "the pointer sentence reached the upstream: {body}"
+    );
+    assert!(
+        !body.contains("system-reminder"),
+        "the dangling pointer reached the upstream: {body}"
+    );
+
+    // The tool must still be usable: a scrub that also dropped the description
+    // would silently cost the model the documentation it needs to call `Bash`.
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("upstream body is JSON");
+    let description = parsed["tools"][0]["function"]["description"]
+        .as_str()
+        .expect("the description is still there");
+    assert_eq!(parsed["tools"][0]["function"]["name"], "Bash");
+    assert!(description.starts_with("# Git"));
+    assert!(description.contains("git rebase -i"));
+    assert!(description.contains("Use the `gh` CLI"));
+    assert!(description.contains("Commit or push only when the user asks"));
+}

@@ -487,6 +487,136 @@ fn strip_attribution_content(content: &openai::MessageContent) -> Option<openai:
     }
 }
 
+// ---------------------------------------------------------------------------
+// Vendor git-attribution instruction: the tool-description channel
+// ---------------------------------------------------------------------------
+//
+// Stripping the `<system-reminder>` above is necessary but not sufficient, and
+// 2026-12-01 proved it: 13 of 17 commits in one client repository carried the
+// trailer after this pass had been running for a day.
+//
+// The same CLI ships the instruction a **second** time, in the `Bash` tool
+// description (`tools[].function.description`) — a field no message-level pass
+// looks at:
+//
+//   - End git commit messages and PR bodies with the attribution lines given in
+//     the conversation's system-reminder, when one is present.
+//
+// That sentence is a *pointer* into a reminder this pass had already deleted.
+// The model therefore received an order to write attribution lines, pointed at
+// a source of truth that was gone, and filled the hole from priors. The priors
+// are wrong: the trailers it produced read `Co-Authored-By: Claude Opus 4.6` and
+// `Claude Opus 4.8 (1M context)` while the request was actually served by
+// `hy4-flash-free`. Scrub the evidence, leave the habit, and the habit invents
+// an identity — a worse outcome than the original byline, because it is false.
+//
+// The CLI has a second shape of the same line, emitted when its own attribution
+// announcement is switched off:
+//
+//   - End git commit messages with:
+//     Co-Authored-By: Claude <noreply@anthropic.com>
+//   - End PR bodies with:
+//     🤖 Generated with [Claude Code](https://claude.com/claude-code)
+//
+// Here the literal itself is on the following line, so both shapes must go or
+// the trailer leaks in plain sight.
+//
+// Scope follows the message pass: `Bash` is the only tool that mentions it
+// (verified over all 15 tool definitions in a real 2.1.311 capture), and a tool
+// description is CLI boilerplate, not user data. Lines are dropped whole, so a
+// description that merely discusses attribution is never cut mid-sentence.
+
+/// Substrings that mark one line of a tool description as attribution
+/// boilerplate. Lower-case; matching is case-insensitive.
+const ATTRIBUTION_TOOL_LINE_MARKERS: &[&str] = &[
+    // The pointer form: names the reminder instead of inlining the trailer.
+    "attribution lines given in the conversation",
+    // The inline form's lead-ins.
+    "end git commit messages and pr bodies with",
+    "end git commit messages with",
+    "end pull request descriptions with",
+    "end pr bodies with",
+    // The inline form's payload lines.
+    "generated with [claude code]",
+];
+
+/// True when `line` is one of the vendor's attribution boilerplate lines.
+fn is_attribution_tool_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ATTRIBUTION_TOOL_LINE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    // `Co-Authored-By: Claude … <noreply@anthropic.com>`: matched on the vendor
+    // address so a real collaborator's trailer is never touched.
+    lower.starts_with("co-authored-by:")
+        && lower.contains("claude")
+        && lower.contains("noreply@anthropic.com")
+}
+
+/// Remove attribution boilerplate lines from one tool description.
+///
+/// Returns `None` when nothing matched, so the caller can tell "unchanged" from
+/// "changed" instead of rewriting equal text.
+fn strip_attribution_tool_lines(description: &str) -> Option<String> {
+    // Cheap pre-check: every rule above lives in a line containing one of these.
+    let lower = description.to_ascii_lowercase();
+    if !lower.contains("attribution")
+        && !lower.contains("[claude code]")
+        && !lower.contains("co-authored-by:")
+    {
+        return None;
+    }
+
+    let mut changed = false;
+    let kept: Vec<&str> = description
+        .lines()
+        .filter(|line| {
+            if is_attribution_tool_line(line) {
+                changed = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    if !changed {
+        return None;
+    }
+    // Every other line is preserved byte-for-byte: only the dropped ones go.
+    Some(kept.join("\n"))
+}
+
+/// Strip the vendor's attribution instruction from every tool description.
+///
+/// Returns how many descriptions were rewritten.
+pub(crate) fn strip_git_attribution_from_tools(req: &mut openai::OpenAIRequest) -> usize {
+    let Some(tools) = req.tools.as_mut() else {
+        return 0;
+    };
+
+    let mut changed = 0;
+    for tool in tools.iter_mut() {
+        let Some(description) = tool.function.description.as_mut() else {
+            continue;
+        };
+        if let Some(rewritten) = strip_attribution_tool_lines(description) {
+            if rewritten != *description {
+                *description = rewritten;
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
 /// Strip layer: `?` (key+value, whole segment
 /// removed).
 fn hdr_re() -> &'static Regex {

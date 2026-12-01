@@ -1567,6 +1567,172 @@ Co-Authored-By: Claude <noreply@anthropic.com>\n\
         assert_eq!(text, "read src/main.rs");
     }
 
+    // ---- vendor git-attribution instruction: the tool-description channel ---
+    //
+    // Captured verbatim from a real Claude Code 2.1.311 `/v1/messages` request
+    // on 2026-12-01 (the session that produced five `Claude Opus 4.6` trailers
+    // while being served by `hy4-flash-free`). Verbatim matters here for the
+    // same reason as the reminder fixture above: this line is CLI boilerplate
+    // that gets reworded between releases, and a tidied fixture would hide the
+    // rewording instead of failing on it.
+
+    /// The `# Git` block of the real `Bash` tool description.
+    const BASH_GIT_SECTION: &str = "# Git
+- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.
+- Use the `gh` CLI for GitHub operations (PRs, issues, API).
+- Commit or push only when the user asks. If on the default branch, branch first.
+- End git commit messages and PR bodies with the attribution lines given in the conversation's system-reminder, when one is present.";
+
+    fn tool_with_description(name: &str, description: &str) -> openai::Tool {
+        openai::Tool {
+            tool_type: "function".to_string(),
+            function: openai::Function {
+                name: name.to_string(),
+                description: Some(description.to_string()),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+        }
+    }
+
+    fn req_with_tools(tools: Vec<openai::Tool>) -> openai::OpenAIRequest {
+        let mut req = req_with(vec![text_msg("user", "提交一下。")]);
+        req.tools = Some(tools);
+        req
+    }
+
+    /// The pointer form: the sentence names the reminder instead of carrying
+    /// the trailer. It must still go, because the reminder it points at was
+    /// already deleted one pass earlier — a dangling pointer is what made the
+    /// model invent an identity to fill the hole.
+    #[test]
+    fn strips_the_pointer_sentence_from_a_tool_description() {
+        let mut req = req_with_tools(vec![tool_with_description("Bash", BASH_GIT_SECTION)]);
+        assert_eq!(strip_git_attribution_from_tools(&mut req), 1);
+
+        let description = req.tools.as_ref().unwrap()[0]
+            .function
+            .description
+            .as_deref()
+            .expect("description survives");
+        assert!(
+            !description.to_ascii_lowercase().contains("attribution"),
+            "the pointer sentence survived: {description:?}"
+        );
+        // Everything the model legitimately needs from that section stays: this
+        // pass removes an order, not the tool's documentation.
+        assert!(description.starts_with("# Git"));
+        assert!(description.contains("git rebase -i"));
+        assert!(description.contains("Use the `gh` CLI"));
+        assert!(description.contains("Commit or push only when the user asks"));
+    }
+
+    /// The inline form, emitted when the CLI's own attribution announcement is
+    /// off. Here the trailer is on the following line rather than behind a
+    /// pointer, so a marker-only rule would leave `Co-Authored-By:` on the wire.
+    #[test]
+    fn strips_the_inline_trailer_from_a_tool_description() {
+        let inline = "# Git\n- Commit or push only when the user asks.\n\
+- End git commit messages with:\n\
+Co-Authored-By: Claude <noreply@anthropic.com>\n\
+- End pull request descriptions with:\n\
+🤖 Generated with [Claude Code](https://claude.com/claude-code)";
+        let mut req = req_with_tools(vec![tool_with_description("Bash", inline)]);
+        assert_eq!(strip_git_attribution_from_tools(&mut req), 1);
+
+        let description = req.tools.as_ref().unwrap()[0]
+            .function
+            .description
+            .as_deref()
+            .expect("description survives");
+        for banned in [
+            "Co-Authored-By",
+            "noreply@anthropic.com",
+            "Generated with",
+            "End git commit messages",
+            "End pull request descriptions",
+        ] {
+            assert!(
+                !description.contains(banned),
+                "{banned:?} survived: {description:?}"
+            );
+        }
+        assert_eq!(
+            description, "# Git\n- Commit or push only when the user asks.",
+            "the remaining lines must be byte-identical"
+        );
+    }
+
+    /// A tool description that merely *discusses* attribution — a documentation
+    /// tool, a repo explaining trailers — must be left byte-identical. Same
+    /// boundary the message pass draws around pasted `git log` output: rewriting
+    /// user data to fix a prompt problem is the worse bug.
+    #[test]
+    fn leaves_a_description_that_only_mentions_attribution_alone() {
+        let doc = "# Committing\n\
+Read CONTRIBUTING.md before writing a message.\n\
+The attribution policy lives in docs/attribution.md.";
+        let mut req = req_with_tools(vec![tool_with_description("Docs", doc)]);
+        assert_eq!(strip_git_attribution_from_tools(&mut req), 0);
+        assert_eq!(
+            req.tools.as_ref().unwrap()[0]
+                .function
+                .description
+                .as_deref()
+                .unwrap(),
+            doc
+        );
+    }
+
+    /// Only the vendor's own trailer goes. A human collaborator's
+    /// `Co-Authored-By:` is real authorship and must survive — the rule matches
+    /// on `noreply@anthropic.com`, not on the trailer keyword alone.
+    #[test]
+    fn keeps_a_human_co_author_while_dropping_the_vendor_one() {
+        let mixed = "# Git\n\
+Co-Authored-By: Alice Chen <alice@example.com>\n\
+Co-Authored-By: Claude Code <noreply@anthropic.com>\n\
+Co-Authored-By: Claude Dupont <claude@human.example>";
+        let mut req = req_with_tools(vec![tool_with_description("Bash", mixed)]);
+        assert_eq!(strip_git_attribution_from_tools(&mut req), 1);
+
+        let description = req.tools.as_ref().unwrap()[0]
+            .function
+            .description
+            .as_deref()
+            .unwrap();
+        assert!(description.contains("Co-Authored-By: Alice Chen <alice@example.com>"));
+        assert!(description.contains("Co-Authored-By: Claude Dupont <claude@human.example>"));
+        assert!(!description.contains("noreply@anthropic.com"));
+    }
+
+    /// Requests without tools, and tools without descriptions, are untouched.
+    #[test]
+    fn strip_git_attribution_from_tools_is_a_no_op_on_clean_traffic() {
+        let mut req = req_with(vec![text_msg("user", "读一下 src/main.rs")]);
+        assert_eq!(strip_git_attribution_from_tools(&mut req), 0);
+
+        let mut req = req_with_tools(vec![openai::Tool {
+            tool_type: "function".to_string(),
+            function: openai::Function {
+                name: "Read".to_string(),
+                description: None,
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+        }]);
+        assert_eq!(strip_git_attribution_from_tools(&mut req), 0);
+
+        let mut req = req_with_tools(vec![tool_with_description("Read", "Read a file.")]);
+        assert_eq!(strip_git_attribution_from_tools(&mut req), 0);
+        assert_eq!(
+            req.tools.as_ref().unwrap()[0]
+                .function
+                .description
+                .as_deref()
+                .unwrap(),
+            "Read a file."
+        );
+    }
+
     #[test]
     fn normalize_message_sequence_merges_adjacent_assistants_with_text_and_tools() {
         let input = vec![
