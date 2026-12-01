@@ -245,9 +245,27 @@ impl QrSessions {
             urlencoded_query(QR_PARAMS),
             urlencode(&token)
         );
-        let resp = get_json(&client, &url).await?;
+        let csrf = csrf_from_jar(&jar);
+        let resp = get_json_with(&client, &url, Some(&csrf)).await?;
         let data = resp.get("data").cloned().unwrap_or(Value::Null);
-        let raw = data.get("status").map(scalar_to_string).unwrap_or_default();
+        // A non-zero error_code with no `status` means the poll itself was
+        // rejected (e.g. 2035 非法请求). Surface it instead of hanging on
+        // "waiting" forever — that silent mapping is what made a failed scan
+        // look like it was still waiting.
+        let err_code = data.get("error_code").and_then(scalar_to_i64).unwrap_or(0);
+        let has_status = data.get("status").is_some() || data.get("status_str").is_some();
+        if err_code != 0 && !has_status {
+            let desc = data
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("非法请求");
+            bail!("豆包登录轮询被拒绝: {desc} (error_code={err_code})");
+        }
+        let raw = data
+            .get("status")
+            .or_else(|| data.get("status_str"))
+            .map(scalar_to_string)
+            .unwrap_or_default();
         let status = qr_status(&raw);
         if status != "waiting" {
             tracing::info!(target: "doubao_qr", "check_qrconnect raw_status={raw:?} mapped={status} data={data}");
@@ -357,9 +375,21 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
-    let resp = client
+    get_json_with(client, url, None).await
+}
+
+/// GET a passport endpoint as JSON. `csrf` (when given) is sent as
+/// `x-tt-passport-csrf-token`: the passport API rejects `check_qrconnect` (and
+/// the confirm calls) with `error_code 2035 非法请求` unless that header matches
+/// the `passport_csrf_token` cookie set by `get_qrcode`.
+async fn get_json_with(client: &reqwest::Client, url: &str, csrf: Option<&str>) -> Result<Value> {
+    let mut req = client
         .get(url)
-        .header("referer", "https://www.doubao.com/")
+        .header("referer", "https://www.doubao.com/");
+    if let Some(csrf) = csrf.filter(|c| !c.is_empty()) {
+        req = req.header("x-tt-passport-csrf-token", csrf);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| anyhow!("无法连接豆包登录服务: {e}"))?;
@@ -370,6 +400,22 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
     resp.json::<Value>()
         .await
         .map_err(|e| anyhow!("官方登录响应格式已变化: {e}"))
+}
+
+/// Read the `passport_csrf_token` the login jar holds (set by `get_qrcode`).
+fn csrf_from_jar(jar: &reqwest::cookie::Jar) -> String {
+    use reqwest::cookie::CookieStore;
+    let Ok(parsed) = reqwest::Url::parse("https://accounts.doubao.com/") else {
+        return String::new();
+    };
+    let Some(header) = jar.cookies(&parsed) else {
+        return String::new();
+    };
+    let Ok(s) = header.to_str() else { return String::new() };
+    s.split(';')
+        .find_map(|kv| kv.trim().strip_prefix("passport_csrf_token="))
+        .map(|v| v.to_string())
+        .unwrap_or_default()
 }
 
 /// Complete a confirmed login: follow redirects to set cookies, resolve the
@@ -413,7 +459,7 @@ async fn finish_confirmed(
             ("sdk_version", "2.2.5"),
         ])
     );
-    let info = get_json(client, &info_url).await?;
+    let info = get_json_with(client, &info_url, Some(&csrf_from_jar(jar))).await?;
     let user = info.get("data").cloned().unwrap_or(Value::Null);
     let uid = user
         .get("user_id_str")
@@ -536,6 +582,19 @@ mod tests {
         assert_eq!(web, "7714247264935970304");
         assert_eq!(aid, "1044603");
         assert_eq!(pc, "2.39.7");
+    }
+
+    /// `check_qrconnect` rejects requests (2035 非法请求) unless the
+    /// `x-tt-passport-csrf-token` header carries the cookie's csrf value.
+    /// `csrf_from_jar` is the source of that header.
+    #[test]
+    fn reads_csrf_token_from_jar() {
+        let jar = reqwest::cookie::Jar::default();
+        let url = reqwest::Url::parse("https://accounts.doubao.com/passport/web/get_qrcode/").unwrap();
+        jar.add_cookie_str("passport_csrf_token=abc123; Domain=doubao.com; Path=/", &url);
+        assert_eq!(csrf_from_jar(&jar), "abc123");
+        // Empty jar -> empty token (never a bogus header value).
+        assert_eq!(csrf_from_jar(&reqwest::cookie::Jar::default()), "");
     }
 
     #[test]
