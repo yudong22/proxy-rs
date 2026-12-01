@@ -63,6 +63,7 @@ fn doubao_store_round_trips_and_toggles() {
         uid: "uid-123".into(),
         nickname: "n".into(),
         sec_user_id: String::new(),
+        web_id: String::new(),
         enabled: true,
         cooldown_until_ms: None,
         last_error: String::new(),

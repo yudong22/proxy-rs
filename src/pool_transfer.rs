@@ -229,6 +229,7 @@ mod tests {
             uid: "uid-xyz".into(),
             nickname: "nick".into(),
             sec_user_id: String::new(),
+            web_id: String::new(),
             enabled: true,
             cooldown_until_ms: None,
             last_error: String::new(),

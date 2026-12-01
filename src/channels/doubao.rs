@@ -187,9 +187,8 @@ struct Discovered {
     ms_token: String,
     cookies: Vec<super::DoubaoCookie>,
     uid: String,
-    /// Doubao's `web_id` from `rtokens`. Captured for diagnostics/display; not
-    /// required to authenticate.
-    #[allow(dead_code)]
+    /// Doubao's `web_id` from `rtokens`. Sent as the upstream `web_id` query
+    /// param — required for the chat endpoint to accept the user.
     web_id: String,
     nickname: String,
     sec_user_id: String,
@@ -227,6 +226,7 @@ pub fn import(paths: &[String]) -> serde_json::Value {
             ms_token: found.ms_token.clone(),
             cookies: found.cookies.clone(),
             uid: found.uid.clone(),
+            web_id: found.web_id.clone(),
             nickname: found.nickname.clone(),
             sec_user_id: found.sec_user_id.clone(),
             enabled: true,

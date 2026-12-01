@@ -32,9 +32,14 @@ pub struct DoubaoCredential {
     pub ms_token: String,
     #[serde(default)]
     pub cookies: Vec<DoubaoCookie>,
-    /// ByteDance user id from `rtokens.user_unique_id` / `/saman/last_user`.
+    /// ByteDance user id from `rtokens.user_unique_id` / `/saman` — this is the
+    /// upstream `device_id` (tea_uuid) the chat endpoint requires.
     #[serde(default)]
     pub uid: String,
+    /// Doubao `web_id` from `rtokens.web_id`. Sent as the upstream `web_id`
+    /// query param; without it (and `uid`) the chat endpoint rejects the user.
+    #[serde(default)]
+    pub web_id: String,
     #[serde(default)]
     pub nickname: String,
     #[serde(default)]
