@@ -249,21 +249,37 @@ impl QrSessions {
         let data = resp.get("data").cloned().unwrap_or(Value::Null);
         let raw = data.get("status").map(scalar_to_string).unwrap_or_default();
         let status = qr_status(&raw);
+        if status != "waiting" {
+            tracing::info!(target: "doubao_qr", "check_qrconnect raw_status={raw:?} mapped={status} data={data}");
+        }
 
         match status {
-            "confirmed" => {
-                let credential = finish_confirmed(&client, &jar, &data).await?;
-                let account_id = credential.id.clone();
-                let stored = credential.clone();
-                super::upsert_doubao(stored)?;
-                let mut map = self.inner.lock().map_err(|_| anyhow!("锁失败"))?;
-                if let Some(s) = map.get_mut(id) {
-                    s.status = "confirmed";
-                    s.account_id = Some(account_id.clone());
-                    s.image.clear();
+            "confirmed" => match finish_confirmed(&client, &jar, &data).await {
+                Ok(credential) => {
+                    let account_id = credential.id.clone();
+                    super::upsert_doubao(credential)?;
+                    if let Ok(mut map) = self.inner.lock() {
+                        if let Some(s) = map.get_mut(id) {
+                            s.status = "confirmed";
+                            s.account_id = Some(account_id.clone());
+                            s.image.clear();
+                        }
+                    }
+                    tracing::info!(target: "doubao_qr", "scan login confirmed, account {account_id} saved");
+                    Ok(status_json("confirmed", Some(account_id)))
                 }
-                Ok(status_json("confirmed", Some(account_id)))
-            }
+                Err(e) => {
+                    // Surface the real reason (cookie jar empty / scrape / uid) and
+                    // stop re-polling, so the UI shows it once instead of looping.
+                    tracing::warn!(target: "doubao_qr", "scan login finish failed: {e}");
+                    if let Ok(mut map) = self.inner.lock() {
+                        if let Some(s) = map.get_mut(id) {
+                            s.status = "canceled";
+                        }
+                    }
+                    Err(e)
+                }
+            },
             other => {
                 let mut map = self.inner.lock().map_err(|_| anyhow!("锁失败"))?;
                 if let Some(s) = map.get_mut(id) {
@@ -404,6 +420,7 @@ async fn finish_confirmed(
         .or_else(|| user.get("user_id"))
         .map(scalar_to_string)
         .unwrap_or_default();
+    tracing::info!(target: "doubao_qr", "account/info uid={uid:?} raw={user}");
     if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
         bail!("未取得已登录账号身份，请重新扫码");
     }
@@ -428,6 +445,11 @@ async fn finish_confirmed(
 
     // Cookies for doubao.com, read straight from the session jar.
     let cookies = cookies_from_jar(jar);
+    tracing::info!(
+        target: "doubao_qr",
+        "web_id={web_id} cookies={:?}",
+        cookies.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+    );
     if !cookies.iter().any(|c| c.name == "sessionid" || c.name == "sessionid_ss") {
         bail!("扫码已确认，但登录凭证尚未就绪，请重试");
     }
