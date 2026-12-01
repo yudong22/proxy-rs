@@ -62,6 +62,11 @@ pub(crate) struct BundlePayload {
     pub(crate) credentials: Vec<WorkBuddyCredential>,
     #[serde(default)]
     pub(crate) api_keys: Vec<ApiKeyEntry>,
+    /// Doubao Work login states (`src/channels/`), carried alongside WorkBuddy
+    /// credentials so a gateway move migrates every imported channel. Not part
+    /// of the live chat pool yet, but they must survive a transfer.
+    #[serde(default)]
+    pub(crate) doubao_credentials: Vec<crate::channels::DoubaoCredential>,
     /// **Inbound** gateway accounts (`client_accounts.rs`).
     ///
     /// Carried in the same file as the outbound identity pool because the user
@@ -82,6 +87,9 @@ pub(crate) struct BundlePayload {
 pub struct BundleCounts {
     pub credentials: usize,
     pub api_keys: usize,
+    /// Defaulted so a v2 envelope (which has no such field) still deserializes.
+    #[serde(default)]
+    pub doubao_credentials: usize,
     /// Defaulted so a v1 envelope (which has no such field) still deserializes.
     #[serde(default)]
     pub client_accounts: usize,
@@ -126,6 +134,8 @@ pub(crate) struct BundleFile {
     pub(crate) credentials: Vec<WorkBuddyCredential>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) api_keys: Vec<ApiKeyEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) doubao_credentials: Vec<crate::channels::DoubaoCredential>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) client_accounts: Vec<crate::client_accounts::ClientAccount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

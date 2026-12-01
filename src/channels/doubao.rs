@@ -16,6 +16,20 @@
 //!
 //! When a key cannot be obtained (e.g. Keychain locked, non-macOS), the cookie
 //! row is reported with an honest error instead of being silently skipped.
+//!
+//! ## Live-request findings (verified 2026-12)
+//!
+//! The scanned cookies authenticate against `www.doubao.com` **after** the
+//! 32-byte host digest is stripped (see [`strip_host_digest`]). The chat
+//! endpoint is `POST https://www.doubao.com/samantha/chat/completion`, a Go
+//! backend that takes `messages[].content` as a **JSON-encoded string** of an
+//! `{"text": "…"}` object (an array/plain string is rejected with
+//! `cannot unmarshal … into expr.EText`). A correct request still gets
+//! `710022002 当前服务访问频繁` because the consumer web channel needs a
+//! freshly SDK-generated `msToken` + anti-bot signature per request, which the
+//! static Local Storage value does not satisfy. Routing live chat therefore
+//! needs that token generator; no public/OAuth endpoint exists (unlike
+//! WorkBuddy), and Buddy2api has no Doubao-client code to borrow.
 
 use super::{DetectedCredential, DiscoveryResult, ScannedDir};
 use crate::channels::types::mask_uid;
@@ -632,15 +646,29 @@ fn decrypt_chromium_value(blob: &[u8], key: &[u8; 16]) -> Result<String, String>
     if blob.len() < 3 + 16 {
         return Err("invalid cookie blob".into());
     }
-    // Skip the 3-byte version tag (`v10`/`v11`); older blobs used a 32-byte
-    // SHA-256 host prefix which we do not need to strip for our cookie names.
+    // Skip the 3-byte version tag (`v10`/`v11`).
     let ciphertext = &blob[3..];
     let iv = [b' '; 16];
     let dec = Aes128CbcDec::new(key.into(), &iv.into());
     let plain = dec
         .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
         .map_err(|_| "cookie decrypt failed".to_string())?;
-    Ok(String::from_utf8_lossy(&plain).to_string())
+    Ok(String::from_utf8_lossy(strip_host_digest(&plain)).to_string())
+}
+
+/// Strip the 32-byte SHA-256(host_key) digest Chromium prepends to the cookie
+/// plaintext from DB version 24 onward.
+///
+/// Verified against the live DoubaoWork DB: the real `sessionid` value
+/// (`24041422…`) followed a 32-byte binary digest. The strip is conditional so
+/// an older blob whose value is already printable is left intact — the digest is
+/// binary, a real value is not.
+fn strip_host_digest(plain: &[u8]) -> &[u8] {
+    if plain.len() > 32 && !plain[..32].iter().all(|b| b.is_ascii_graphic()) {
+        &plain[32..]
+    } else {
+        plain
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -707,5 +735,21 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&value).unwrap();
         assert_eq!(v["user_unique_id"], "1967442514159468");
         assert_eq!(v["web_id"], "7714247264935970304");
+    }
+
+    /// The cookie plaintext carries a 32-byte host digest before the real value
+    /// (Chromium DB v24+). Reproduction of the real DoubaoWork `sessionid`.
+    #[test]
+    fn strips_the_32_byte_host_digest() {
+        let mut plain = vec![0u8; 32];
+        plain[0] = 0x55;
+        plain[1] = 0xf7;
+        plain.extend_from_slice(b"24041422eff84c188a9d93143fbfa45b");
+        assert_eq!(
+            strip_host_digest(&plain),
+            b"24041422eff84c188a9d93143fbfa45b"
+        );
+        // A short printable value (no digest) is returned unchanged.
+        assert_eq!(strip_host_digest(b"short-value"), b"short-value");
     }
 }
