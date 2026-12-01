@@ -5,64 +5,19 @@
  * then re-baselines the badges.
  */
 
-import { $, html, setText } from '../../core/dom.js';
+import { $, setText } from '../../core/dom.js';
 import { invoke } from '../../core/ipc.js';
 import { captureBaseline, refreshSectionBadges } from './badges.js';
 import { renderClientAccounts } from './client-accounts.js';
 
-/** Populate the provider dropdown from the backend's built-in presets. */
-export async function loadProviders() {
-  try {
-    const res = await invoke('get_providers');
-    if (!res?.providers) return;
-    const select = $('#setting-provider');
-    if (!select) return;
-    // Append each channel's pool count to the matching preset label so the
-    // provider list shows which upstream actually has credentials to serve.
-    const counts = await channelCounts();
-    const labelFor = (p) => {
-      const ch = p.id === 'doubao-work' ? 'doubao' : (p.models_config_url ? 'workbuddy' : null);
-      const n = ch ? counts[ch] : undefined;
-      return n === undefined ? p.name : `${p.name} · ${n} 个账号`;
-    };
-    select.innerHTML = res.providers
-      .map(p => html`<option value="${p.id}">${labelFor(p)}</option>`)
-      .join('') + '<option value="custom">自定义服务商 (Custom)</option>';
-    const hint = $('#provider-pool-hint');
-    if (hint) {
-      const wb = counts.workbuddy || 0;
-      const db = counts.doubao || 0;
-      hint.textContent = `账号池现状：WorkBuddy ${wb} 个 · 豆包 ${db} 个。WorkBuddy 模型直接使用；豆包模型在「渠道账号管理 → 拉取可用模型」中以 doubao/ 前缀提供。`;
-    }
-  } catch (err) {
-    console.error('loadProviders error:', err);
-  }
-}
-
-/** Map channel id → enabled account count (from channels_list). */
-async function channelCounts() {
-  try {
-    const res = await invoke('channels_list');
-    const out = {};
-    for (const c of res?.channels || []) out[c.id] = c.account_count || 0;
-    return out;
-  } catch {
-    return {};
-  }
-}
-
 /** Load the persisted settings into the form. */
 export async function loadSettings() {
-  await loadProviders();
   try {
     const s = await invoke('get_settings');
     if (!s) return;
 
-    $('#setting-provider').value = s.provider_id || 'workbuddy-cn';
-    $('#setting-custom-url').value = s.custom_url || '';
-    // No api_key field: this form no longer carries one (keys live in the pool,
-    // added from 模型提供商). The backend therefore keeps the stored value when
-    // the field is absent, instead of clearing it.
+    // 预设服务商 / 自定义地址 UI 已移除；后端保留已存储的值，这里不再读取。
+    // No api_key field: this form no longer carries one (keys live in the pool).
     $('#setting-port').value = s.port || 3456;
     $('#setting-bind').value = s.bind || '127.0.0.1';
     $('#setting-reasoning-model').value = s.reasoning_model || '';

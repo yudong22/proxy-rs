@@ -16,8 +16,9 @@ export async function saveSettings() {
   statusEl.textContent = '保存中...';
 
   const payload = {
-    provider_id: $('#setting-provider').value,
-    custom_url: $('#setting-custom-url').value,
+    // The 模型提供商 section was removed from the UI; provider_id / custom_url
+    // are no longer editable here, so we omit them and the backend keeps its
+    // stored values (an absent field means "unchanged").
     // Deliberately no `api_key`: the form has no field for it, and the backend
     // treats an empty value as "keep the stored one". Posting a phantom "" would
     // be indistinguishable from clearing it.

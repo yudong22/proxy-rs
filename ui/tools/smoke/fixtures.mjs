@@ -239,7 +239,7 @@ const MOCK = {
 
 /** What the UI must produce. Values captured from the pre-split build. */
 const EXPECTED = {
-  counts: { credentialRows: 5, providerOptions: 3, speedRows: 9 },
+  counts: { credentialRows: 5, speedRows: 9 },
   // 8 metric rows + the 会话 header row.
   speedMetrics: {
     '请求次数': '7',

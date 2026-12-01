@@ -28,7 +28,6 @@ export async function checkBoot(ctx) {
       return {
         counts: {
           credentialRows: rows.length,
-          providerOptions: document.querySelector('#setting-provider')?.options.length,
           speedRows: document.querySelectorAll('#speed-sessions-body tr').length,
         },
         // The overview's second card row. 缓存命中率 is deliberately inert: it

@@ -22,33 +22,6 @@ export function renderSettings() {
   const root = $('#tab-settings');
   if (!root) return;
 
-  const provider = section('provider', '模型提供商', html`
-    <div class="form-group">
-      <label for="setting-provider">预设服务商</label>
-      <select id="setting-provider"></select>
-      <p class="hint" id="provider-pool-hint"></p>
-    </div>
-    ${raw(input(
-      'setting-custom-url',
-      '自定义接口地址 (可选)',
-      '留空使用服务商默认接口地址',
-    ))}
-    <p class="hint">
-      上游密钥在这里添加：粘贴 API Key 后会加入身份池（账号 / 密钥）并可在其中切换默认身份。
-    </p>
-    <!-- The key-entry row lives here rather than in 身份池: this is the
-         provider section, and a key belongs to the provider being configured.
-         身份池 manages which saved identity is the default, not how to add one. -->
-    <div class="wb-key-add-row">
-      <input type="password" id="wb-new-key" class="log-input wb-key-input"
-        placeholder="粘贴上游 API Key" autocomplete="off">
-      <input type="text" id="wb-new-key-label" class="log-input wb-label-input"
-        placeholder="备注 (可选)" autocomplete="off">
-      <button type="button" class="btn btn-small btn-primary" id="btn-wb-key-add">＋ 添加密钥</button>
-      <button type="button" class="btn btn-small btn-show-hide" id="btn-wb-key-visibility">显示</button>
-    </div>
-  `, { open: true });
-
   const claude = section('claude', 'Claude Code 一键写入 (~/.claude/settings.json)', html`
     <div class="form-row">
       ${raw(input('setting-claude-model', '默认主模型 (ANTHROPIC_MODEL)', '例如 deepseek-chat', { group: 'half' }))}
@@ -188,6 +161,9 @@ export function renderSettings() {
       <button type="button" class="btn btn-small btn-primary" id="btn-wb-qrcode">
         📱 扫码添加账号
       </button>
+      <button type="button" class="btn btn-small" id="btn-channel-qr" title="用豆包 App 扫码登录并加入账号（无需桌面客户端）">
+        📱 豆包扫码登录
+      </button>
       <button type="button" class="btn btn-small" id="btn-wb-checkin-all">
         🎁 账号池一键打卡
       </button>
@@ -274,7 +250,6 @@ export function renderSettings() {
       <select id="channel-select" class="log-input"></select>
       <button type="button" class="btn btn-small btn-primary" id="btn-channel-discover">重新检测</button>
       <button type="button" class="btn btn-small" id="btn-channel-import-all">一键导入</button>
-      <button type="button" class="btn btn-small" id="btn-channel-qr" title="用豆包 App 扫码登录并加入账号（无需桌面客户端）">📱 扫码登录</button>
       <button type="button" class="btn btn-small" id="btn-channel-models" title="拉取当前渠道的可用模型">🔍 拉取可用模型</button>
       <button type="button" class="btn btn-small" id="btn-channel-test-connection" title="测试当前渠道的上游连通性">⚡️ 测试连接</button>
       <input type="hidden" id="channel-preview-token">
@@ -295,7 +270,6 @@ export function renderSettings() {
       ${raw(identityPool)}
       ${raw(channels)}
       ${raw(clientAccounts)}
-      ${raw(provider)}
       ${raw(claude)}
       ${raw(codex)}
       ${raw(dsh)}
