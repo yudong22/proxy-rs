@@ -173,7 +173,14 @@ fn random_uuid() -> String {
 /// Mirrors the desktop client's payload: the router needs
 /// `conversation_init_ext` (model selection + reasoning) and
 /// `general_task_param` or it falls back to "出了问题，请稍后重试".
-fn build_body(prompt: &str, model: &str, device_id: &str) -> serde_json::Value {
+fn build_body(prompt: &str, model: &str, device_id: &str, conv: Option<&ReusableConv>) -> serde_json::Value {
+    // Reuse the caller's existing conversation when we have one: keep the same
+    // conversation/section ids and tell the server not to create a new one.
+    let reuse = conv.filter(|c| !c.conversation_id.is_empty());
+    let conversation_id = reuse.map(|c| c.conversation_id.clone()).unwrap_or_else(|| "0".into());
+    let last_section_id = reuse.map(|c| c.section_id.clone()).unwrap_or_default();
+    let last_message_index = reuse.map(|c| json!(c.last_message_index)).unwrap_or(serde_json::Value::Null);
+    let need_create = reuse.is_none();
     let model_key = map_model(model);
     let local_message_id = format!("msg_{}", short_rand());
     let workspace = "/tmp/doubao-workspace";
@@ -207,10 +214,10 @@ fn build_body(prompt: &str, model: &str, device_id: &str) -> serde_json::Value {
     json!({
         "client_meta": {
             "local_conversation_id": format!("local_{}", short_rand()),
-            "conversation_id": "0",
+            "conversation_id": conversation_id,
             "bot_id": DEFAULT_BOT_ID,
-            "last_section_id": "",
-            "last_message_index": serde_json::Value::Null,
+            "last_section_id": last_section_id,
+            "last_message_index": last_message_index,
         },
         "messages": [{
             "local_message_id": local_message_id,
@@ -250,8 +257,8 @@ fn build_body(prompt: &str, model: &str, device_id: &str) -> serde_json::Value {
             "scene_type": 0,
             "unique_key": random_uuid(),
             "start_seq": 0,
-            "need_create_conversation": true,
-            "conversation_init_option": {"project_id": "", "need_ack_conversation": true},
+            "need_create_conversation": need_create,
+            "conversation_init_option": {"project_id": "", "need_ack_conversation": need_create},
             "conversation_init_ext": {
                 "agent_task_param": task_json,
                 "model_item_key": model_key,
@@ -296,7 +303,7 @@ fn build_body(prompt: &str, model: &str, device_id: &str) -> serde_json::Value {
             "general_task_param": general_json,
             "use_deep_think": "10001",
             "agent_mode": "1",
-            "conversation_init_option": "{\"project_id\":\"\",\"need_ack_conversation\":true}",
+            "conversation_init_option": serde_json::json!({"project_id":"","need_ack_conversation":need_create}).to_string(),
             "sub_conv_firstmet_type": "1",
             "collection_id": "",
             "is_finish": "1",
@@ -541,18 +548,64 @@ fn parse_price(tags: &[String]) -> (Option<(f64, Option<String>)>, Option<String
     (None, None)
 }
 
+/// One reusable upstream conversation, keyed by the caller's stable session id
+/// (Claude/Codex/DSH session). Lets every request from the same client
+/// conversation land in the same Doubao conversation instead of spawning a new
+/// one each turn.
+#[derive(Debug, Clone, Default)]
+struct ReusableConv {
+    conversation_id: String,
+    section_id: String,
+    last_message_index: i64,
+    /// Bound Doubao account; a different account can't continue this conv.
+    account_id: String,
+}
+
+static CONVS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, ReusableConv>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Look up the reusable conversation for a caller session, if the bound account
+/// still matches (otherwise a different account must start fresh).
+fn lookup_conv(session_key: &str, account_id: &str) -> Option<ReusableConv> {
+    let map = CONVS.lock().ok()?;
+    map.get(session_key).filter(|c| c.account_id == account_id).cloned()
+}
+
+fn save_conv(session_key: &str, account_id: &str, reply: &ParsedReply) {
+    if reply.conversation_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = CONVS.lock() {
+        // Bound so a long-running server does not accumulate every session forever.
+        if map.len() > 512 {
+            map.clear();
+        }
+        map.insert(
+            session_key.to_string(),
+            ReusableConv {
+                conversation_id: reply.conversation_id.clone(),
+                section_id: reply.section_id.clone(),
+                last_message_index: reply.last_message_index,
+                account_id: account_id.to_string(),
+            },
+        );
+    }
+}
+
 /// Send one chat request and return the aggregated assistant reply.
 ///
-/// `streaming` only affects how the caller serves the result; the upstream is
-/// always read to completion and aggregated here (the minimal bridge does not
-/// re-stream Doubao's SSE to the client).
+/// When `session_key` is given, the request continues the caller's existing
+/// Doubao conversation (same client → same Doubao conversation). Without it
+/// (or on the first turn) a new conversation is created.
 pub async fn chat(
     client: &reqwest::Client,
     cred: &DoubaoCredential,
     req: &openai::OpenAIRequest,
+    session_key: Option<&str>,
 ) -> Result<openai::OpenAIResponse, String> {
     let prompt = render_prompt(&req.messages);
-    let body = build_body(&prompt, &req.model, &cred.uid);
+    let conv = session_key.and_then(|k| lookup_conv(k, &cred.id));
+    let body = build_body(&prompt, &req.model, &cred.uid, conv.as_ref());
     let (cookie, csrf) = cookie_header(cred);
     let url = format!(
         "{}/chat/completion?{}",
@@ -589,15 +642,50 @@ pub async fn chat(
     }
 
     let text = resp.text().await.map_err(|e| format!("读取豆包响应失败: {e}"))?;
-    parse_sse_text(&text).map(|answer| build_response(&req.model, answer))
+    if std::env::var_os("PROXY_DOUBAO_DEBUG_SSE").is_some() {
+        eprintln!("[doubao raw sse]\n{}", truncate(&text, 100000));
+    }
+    let parsed = parse_sse(&text)?;
+    // Remember the conversation so the caller's next turn continues it.
+    if let Some(key) = session_key {
+        save_conv(key, &cred.id, &parsed);
+    }
+    Ok(build_response(&req.model, parsed.text))
+}
+
+/// Everything a reply yields besides the answer text: the upstream conversation
+/// it lives in (so a caller can continue the *same* Doubao conversation on the
+/// next turn instead of spawning a new one) and the last message index.
+#[derive(Debug, Default, Clone)]
+pub struct ParsedReply {
+    pub text: String,
+    pub conversation_id: String,
+    pub section_id: String,
+    pub last_message_index: i64,
+}
+
+/// Text-only view used by tests and callers that don't care about continuity.
+#[cfg(test)]
+fn parse_sse_text(raw: &str) -> Result<String, String> {
+    parse_sse(raw).map(|r| r.text)
 }
 
 /// Walk an SSE body, keeping the latest full message text and applying deltas.
-fn parse_sse_text(raw: &str) -> Result<String, String> {
+///
+/// Also collects generated-image URLs (`gen_image_block`, block_type 10010):
+/// asking the model to draw in a plain chat makes Doubao run its `image_gen`
+/// tool and stream the finished picture back. Those URLs are appended to the
+/// answer as Markdown so any client can show/download them.
+///
+/// And records the conversation identity from `SSE_ACK` / message events so a
+/// caller can reuse the same upstream conversation on the next turn.
+fn parse_sse(raw: &str) -> Result<ParsedReply, String> {
     let mut answer = String::new();
+    let mut images: Vec<String> = Vec::new();
+    let mut conv = ParsedReply::default();
     let mut event = String::new();
     let mut data_lines: Vec<String> = Vec::new();
-    let handle = |event: &str, data: &str, answer: &mut String| -> Result<(), String> {
+    let handle = |event: &str, data: &str, answer: &mut String, images: &mut Vec<String>, conv: &mut ParsedReply| -> Result<(), String> {
         let data = data.trim();
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
@@ -610,6 +698,9 @@ fn parse_sse_text(raw: &str) -> Result<String, String> {
                     return Err(format!("豆包上游错误 {code}: {msg}"));
                 }
             }
+            // Conversation identity comes from SSE_ACK (the ack client meta) and
+            // is reinforced by every assistant message's own conversation_id.
+            record_conversation(&v, conv);
             if let Some(t) = text_from_event(event, &v) {
                 if event == "FULL_MSG_NOTIFY" {
                     // Assistant full-message snapshot: authoritative, replaces
@@ -622,6 +713,8 @@ fn parse_sse_text(raw: &str) -> Result<String, String> {
                     answer.push_str(&t);
                 }
             }
+            // Generated images ride alongside the text in either event type.
+            collect_images(&v, images);
         }
         Ok(())
     };
@@ -634,7 +727,7 @@ fn parse_sse_text(raw: &str) -> Result<String, String> {
         } else if line.is_empty() {
             if !data_lines.is_empty() {
                 let data = data_lines.join("\n");
-                handle(&event, &data, &mut answer)?;
+                handle(&event, &data, &mut answer, &mut images, &mut conv)?;
                 data_lines.clear();
             }
             event.clear();
@@ -642,12 +735,96 @@ fn parse_sse_text(raw: &str) -> Result<String, String> {
     }
     if !data_lines.is_empty() {
         let data = data_lines.join("\n");
-        handle(&event, &data, &mut answer)?;
+        handle(&event, &data, &mut answer, &mut images, &mut conv)?;
+    }
+    if !images.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let mut md = String::new();
+        for url in images.drain(..) {
+            if seen.insert(url.clone()) {
+                md.push_str(&format!("\n![图片]({url})"));
+            }
+        }
+        if !answer.trim().is_empty() {
+            answer.push('\n');
+        }
+        answer.push_str(md.trim_start_matches('\n'));
     }
     if answer.is_empty() {
         return Err("豆包上游未返回文本内容".into());
     }
-    Ok(answer)
+    conv.text = answer;
+    Ok(conv)
+}
+
+/// Pull conversation/section ids and the highest message index out of an event.
+fn record_conversation(v: &serde_json::Value, conv: &mut ParsedReply) {
+    fn take_str(v: &serde_json::Value, path: &[&str]) -> Option<String> {
+        let mut cur = v;
+        for k in path {
+            cur = cur.get(*k)?;
+        }
+        cur.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+    }
+    // ACK path: ack_client_meta.conversation_info / section_id.
+    if let Some(cid) = take_str(v, &["ack_client_meta", "conversation_info", "conversation_id"])
+        .or_else(|| take_str(v, &["ack_client_meta", "conversation_id"]))
+    {
+        conv.conversation_id = cid;
+    }
+    if let Some(sid) = take_str(v, &["ack_client_meta", "section_id"]) {
+        conv.section_id = sid;
+    }
+    // Message path: meta.conversation_id / section_id / index_in_conv.
+    if conv.conversation_id.is_empty() {
+        if let Some(cid) = take_str(v, &["meta", "conversation_id"])
+            .or_else(|| take_str(v, &["message", "conversation_id"]))
+        {
+            conv.conversation_id = cid;
+        }
+    }
+    if conv.section_id.is_empty() {
+        if let Some(sid) = take_str(v, &["meta", "section_id"]) {
+            conv.section_id = sid;
+        }
+    }
+    for path in [["meta", "index_in_conv"], ["message", "index_in_conv"]] {
+        if let Some(n) = v.get(path[0]).and_then(|x| x.get(path[1])).and_then(|x| x.as_i64()) {
+            if n > conv.last_message_index {
+                conv.last_message_index = n;
+            }
+        }
+    }
+}
+
+/// Collect `gen_image_block.images[].full_size_url`/`uri` URLs from any event.
+fn collect_images(v: &serde_json::Value, out: &mut Vec<String>) {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => {
+                if let Some(block) = o.get("gen_image_block") {
+                    if let Some(imgs) = block.get("images").and_then(|x| x.as_array()) {
+                        for img in imgs {
+                            let url = img
+                                .get("full_size_url")
+                                .and_then(|x| x.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|x| x.as_str())
+                                .or_else(|| img.get("uri").and_then(|x| x.as_str()))
+                                .or_else(|| img.get("thumb_url").and_then(|x| x.as_str()));
+                            if let Some(u) = url.filter(|u| u.starts_with("http")) {
+                                out.push(u.to_string());
+                            }
+                        }
+                    }
+                }
+                o.values().for_each(|x| walk(x, out));
+            }
+            _ => {}
+        }
+    }
+    walk(v, out);
 }
 
 fn build_response(model: &str, answer: String) -> openai::OpenAIResponse {
@@ -679,6 +856,43 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SSE carries the conversation identity in `SSE_ACK`; capturing it is
+    /// what lets the next turn continue the same Doubao conversation.
+    #[test]
+    fn captures_conversation_ids_from_ack() {
+        let body = concat!(
+            "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"38457795778410498\",\"section_id\":\"38457795778410754\",\"conversation_info\":{\"conversation_id\":\"38457795778410498\"}}}\n\n",
+            "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_object\":1,\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"hi\"}}}]}}]}\n\n",
+            "event: FULL_MSG_NOTIFY\ndata: {\"meta\":{\"section_id\":\"38457795778410754\",\"index_in_conv\":2,\"user_type\":2},\"message\":{\"user_type\":2,\"conversation_id\":\"38457795778410498\",\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"hi there\"}}}]}}\n\n",
+        );
+        let r = parse_sse(body).unwrap();
+        assert_eq!(r.conversation_id, "38457795778410498");
+        assert_eq!(r.section_id, "38457795778410754");
+        assert_eq!(r.last_message_index, 2);
+        assert_eq!(r.text, "hi there");
+    }
+
+    /// A reused conversation tells the server not to create a new one and
+    /// carries the conversation/section ids; a fresh one asks to create.
+    #[test]
+    fn build_body_reuses_or_creates_conversation() {
+        let fresh = build_body("hi", "", "uid", None);
+        assert_eq!(fresh.pointer("/client_meta/conversation_id").unwrap(), "0");
+        assert_eq!(fresh.pointer("/option/need_create_conversation").unwrap(), true);
+
+        let conv = ReusableConv {
+            conversation_id: "38457795778410498".into(),
+            section_id: "38457795778410754".into(),
+            last_message_index: 4,
+            account_id: "acc".into(),
+        };
+        let reused = build_body("hi", "", "uid", Some(&conv));
+        assert_eq!(reused.pointer("/client_meta/conversation_id").unwrap(), "38457795778410498");
+        assert_eq!(reused.pointer("/client_meta/last_section_id").unwrap(), "38457795778410754");
+        assert_eq!(reused.pointer("/client_meta/last_message_index").unwrap(), 4);
+        assert_eq!(reused.pointer("/option/need_create_conversation").unwrap(), false);
+    }
 
     #[test]
     fn parses_credit_ratio_and_free_badges() {

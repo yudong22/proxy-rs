@@ -41,7 +41,7 @@ pub(crate) async fn forward_request(
                 "豆包工作：没有可用的登录态，请先在「渠道账号管理」导入账号".to_string(),
             ));
         };
-        let resp = crate::channels::doubao_chat::chat(&client, &cred, &openai_req)
+        let resp = crate::channels::doubao_chat::chat(&client, &cred, &openai_req, Some(&session.session_id))
             .await
             .map_err(ProxyError::Upstream)?;
         return crate::proxy::response::non_streaming_response(

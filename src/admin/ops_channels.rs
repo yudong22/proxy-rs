@@ -338,7 +338,7 @@ pub async fn test_connection(channel: &str) -> Result<Value> {
                 tool_choice: None,
                 extra: Default::default(),
             };
-            match crate::channels::doubao_chat::chat(&reqwest::Client::new(), &cred, &req).await {
+            match crate::channels::doubao_chat::chat(&reqwest::Client::new(), &cred, &req, None).await {
                 Ok(resp) => {
                     let ms = started.elapsed().as_millis() as u64;
                     let text = resp
