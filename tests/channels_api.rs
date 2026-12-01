@@ -113,16 +113,20 @@ fn channel_list_names_both_providers() {
     assert!(ids.contains(&"doubao".to_string()));
 }
 
-/// The channel picker drives model discovery: Doubao has no OpenAI `/models`
-/// endpoint, so its list is the curated set — never an empty "supports nothing"
-/// reply, and never a WorkBuddy `/v3/config` call.
+/// The channel picker drives model discovery: Doubao has no OpenAI `/models`,
+/// so it reads the live model menu through an account, falling back to a
+/// built-in list. Either way the result is non-empty and carries the default
+/// DeepSeek key the chat bridge maps to.
 #[tokio::test]
-async fn doubao_channel_returns_curated_models() {
+async fn doubao_channel_returns_models_with_the_default_key() {
     let iso = isolate("doubao-models");
     let out = proxy_rs::admin::fetch_models("doubao").await.unwrap();
     let models = out.get("models").and_then(|m| m.as_array()).unwrap();
-    assert!(!models.is_empty(), "doubao must return a curated model list: {out}");
-    assert!(models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some("doubao-seed")));
+    assert!(!models.is_empty(), "doubao must return a model list: {out}");
+    assert!(
+        models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some("person-deepseek-v4-1-flash-261017")),
+        "the default DeepSeek key must be present: {out}"
+    );
     drop(iso);
 }
 

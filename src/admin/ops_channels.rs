@@ -238,18 +238,34 @@ async fn probe_workbuddy() -> Result<Value> {
     }))
 }
 
-/// Curated Doubao Work chat models, keyed by the friendly name the UI shows.
-///
-/// Doubao's desktop endpoint has no OpenAI-style `/models` list; the model is
-/// chosen by a per-conversation `model_item_key`, and several friendly names
-/// map onto the same upstream key. This list mirrors [`doubao_chat::map_model`]
-/// so "拉取可用模型" for the Doubao channel returns something real instead of
-/// attempting (and failing) a WorkBuddy `/v3/config` call.
+/// Built-in fallback list of Doubao Work chat models, mirroring the live
+/// `action_bar_v3/brief_list` menu (verified 2026-12). Used only when no account
+/// is available or the live call fails — the real ratios come from the menu's
+/// `tag_list`. `points_ratio` is the credit multiplier the client shows.
 fn doubao_models() -> Vec<Value> {
+    let m = |id: &str, name: &str, ratio: Option<f64>, badge: Option<&str>| {
+        let mut o = json!({ "id": id, "name": name });
+        if let Some(r) = ratio { o["points_ratio"] = json!(r); }
+        if let Some(b) = badge { o["free_badge"] = json!(b); }
+        o
+    };
     vec![
-        json!({ "id": "doubao-seed", "name": "豆包 Seed（默认）" }),
-        json!({ "id": "doubao-seed-lite", "name": "豆包 Seed Lite（更快）" }),
-        json!({ "id": "doubao-kimi", "name": "Kimi（经由豆包工作）" }),
+        m("9", "豆包 2.1 Auto", None, Some("小额免费")),
+        m("person-deepseek-v4-1-flash-261017", "DeepSeek V4.1 Flash", Some(0.01), Some("限时优惠")),
+        m("seed-lite-7b", "豆包 2.1 Lite", Some(0.01), Some("限时优惠")),
+        m("5", "豆包 2.1 Pro", Some(0.65), None),
+        m("person-mimo-v2-6-flash", "MiMo V2.6 Flash", Some(0.03), None),
+        m("person-qwen3-8-flash", "Qwen 3.8 Flash", Some(0.05), None),
+        m("person-mimo-v2-6-pro", "MiMo V2.6 Pro", Some(0.07), None),
+        m("person-glm-5-3-flash-261111", "GLM 5.3 Flash", Some(0.08), None),
+        m("person-deepseek-v4-pro-ga-260813", "DeepSeek V4 Pro", Some(0.46), None),
+        m("person-qwen4-max", "Qwen 4 Max", Some(0.47), Some("新上线")),
+        m("person-qwen3-8-max", "Qwen 3.8 Max", Some(0.74), None),
+        m("person-glm-5-3-261111", "GLM 5.3", Some(0.80), None),
+        m("person-glm-5-4", "GLM 5.4", Some(0.80), Some("新上线")),
+        m("person-kimi-k3-1-pro-261111", "Kimi K3.1 Pro", Some(0.95), None),
+        m("person-kimi-k3-1-pro-highspeed-261111", "Kimi K3.1 Pro 高速", Some(1.44), None),
+        m("person-kimi-k3-261111", "Kimi K3", Some(1.48), None),
     ]
 }
 
@@ -267,8 +283,21 @@ pub async fn fetch_models(channel: &str) -> Result<Value> {
                 .map_err(|e| anyhow!("拉取模型失败: {e}"))?;
             Ok(json!({ "models": models }))
         }
-        // Doubao has no discoverable list; return the curated set.
-        ChannelId::Doubao => Ok(json!({ "models": doubao_models() })),
+        // Doubao has no OpenAI `/models`; read its live model menu through a
+        // usable account. Fall back to the curated list when no account is
+        // available or the interface changes, so the picker is never empty.
+        ChannelId::Doubao => {
+            let live = match channels::first_usable() {
+                Some(cred) => crate::channels::doubao_chat::fetch_models(&cred)
+                    .await
+                    .ok()
+                    .filter(|m| !m.is_empty()),
+                None => None,
+            };
+            let from_live = live.is_some();
+            let models = live.unwrap_or_else(doubao_models);
+            Ok(json!({ "models": models, "source": if from_live { "live" } else { "builtin" } }))
+        }
     }
 }
 

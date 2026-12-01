@@ -307,11 +307,28 @@ fn build_body(prompt: &str, model: &str, device_id: &str) -> serde_json::Value {
 
 /// Map a client-facing model id to a Doubao `model_item_key`. Unknown ids fall
 /// back to the default desktop model so the request still routes.
+/// Map a client-facing model name to Doubao's `model_item_key`.
+///
+/// The fetched model list (and the channel picker) hands clients the real
+/// upstream key as `id`, so a key that already matches the menu shape is passed
+/// through unchanged — that is what makes picking Kimi K3 vs K3.1 vs K3.1 Pro
+/// actually select the right one. Friendly aliases still fuzzy-map.
 fn map_model(model: &str) -> String {
-    let m = model.to_ascii_lowercase();
-    if m.contains("lite") || m.contains("seed-lite") {
+    let m = model.trim();
+    // Already an upstream key the menu uses (numeric ids, or `person-*`/`seed-*`
+    // / `<name>-<ver>`): forward as-is.
+    let looks_like_key = !m.is_empty()
+        && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+'))
+        && (m.chars().all(|c| c.is_ascii_digit())
+            || m.starts_with("person-")
+            || m.starts_with("seed-"));
+    if looks_like_key {
+        return m.to_string();
+    }
+    let l = m.to_ascii_lowercase();
+    if l.contains("lite") {
         "seed-lite-7b".to_string()
-    } else if m.contains("kimi") {
+    } else if l.contains("kimi") {
         "person-kimi-k3-1-pro-261111".to_string()
     } else {
         // Default, and the fallback for any unrecognised name.
@@ -397,6 +414,131 @@ fn blocks_text(blocks: &[serde_json::Value]) -> String {
         }
     }
     out
+}
+
+/// Fetch the account's live model menu (name, upstream key, credit ratio).
+///
+/// Doubao has no OpenAI `/models`; the desktop client reads
+/// `POST /alice/slot/action_bar_v3/brief_list`, which returns the model menu
+/// under `entry_list[].active_switch_conf.menu_conf_v2.model_list.item_list`.
+/// Each entry carries `model_item_key` (the upstream key), `name`, and a
+/// `tag_list` whose text is the credit ratio (`0.80x`, `限时优惠 0.01x`) or a
+/// free badge (`小额免费`). We parse that shape tolerantly (the tree nests
+/// several views) and dedupe by key.
+pub async fn fetch_models(cred: &DoubaoCredential) -> Result<Vec<serde_json::Value>, String> {
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = cookie_header(cred);
+    let url = format!(
+        "{}/alice/slot/action_bar_v3/brief_list?{}",
+        upstream_base(),
+        build_query(cred, &cookie)
+    );
+    let body = json!({ "language_code": "zh", "bot_id": DEFAULT_BOT_ID });
+    let mut builder = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .header("accept", "application/json")
+        .header("content-type", "application/json")
+        .header("origin", upstream_base())
+        .header("referer", format!("{}/chat/", upstream_base()))
+        .header("agw-js-conv", "str")
+        .header("user-agent", crate::channels::doubao::DOUBAO_WORK_USER_AGENT)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(25));
+    if !csrf.is_empty() {
+        builder = builder.header("x-tt-passport-csrf-token", csrf);
+    }
+    let resp = builder.send().await.map_err(|e| format!("拉取模型失败: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("豆包模型接口 {}: {}", status.as_u16(), truncate(&text, 200)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("模型响应格式错误: {e}"))?;
+
+    let mut items = Vec::new();
+    collect_model_items(&v, &mut items);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for it in items {
+        let key = it.get("model_item_key").and_then(|x| x.as_str()).unwrap_or("");
+        if key.is_empty() || !seen.insert(key.to_string()) {
+            continue;
+        }
+        let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let tags: Vec<String> = it
+            .get("tag_list")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.get("text").and_then(|x| x.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (ratio, badge) = parse_price(&tags);
+        let mut obj = json!({ "id": key, "name": name });
+        if let Some((num, disp)) = ratio {
+            obj["points_ratio"] = json!(num);
+            if let Some(b) = disp {
+                obj["free_badge"] = json!(b);
+            }
+        } else if let Some(b) = badge {
+            obj["free_badge"] = json!(b);
+        }
+        out.push(obj);
+    }
+    if out.is_empty() {
+        return Err("豆包模型接口未返回可解析的模型".into());
+    }
+    Ok(out)
+}
+
+/// Recursively collect every object that has both `model_item_key` and `name`.
+fn collect_model_items<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    match v {
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_model_items(x, out)),
+        serde_json::Value::Object(o) => {
+            let has_key = o.get("model_item_key").and_then(|x| x.as_str()).map(|s| !s.is_empty());
+            let has_name = o.get("name").and_then(|x| x.as_str()).is_some();
+            if has_key == Some(true) && has_name {
+                out.push(v);
+            }
+            o.values().for_each(|x| collect_model_items(x, out));
+        }
+        _ => {}
+    }
+}
+
+/// Parse `tag_list` text into a credit ratio and/or a free badge.
+///
+/// `0.80x` / `限时优惠 0.01x` → `(Some(0.80), None)`; `小额免费` / `免费` →
+/// `(None, Some("小额免费"))`. A ratio tag also yields a badge when it carries
+/// extra words (`限时优惠 0.01x`), so the "限时" context is not lost.
+fn parse_price(tags: &[String]) -> (Option<(f64, Option<String>)>, Option<String>) {
+    for t in tags {
+        if let Some(x_pos) = t.find('x') {
+            let digits: String = t[..x_pos]
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if let Ok(n) = digits.parse::<f64>() {
+                let prefix: String = t[..x_pos].chars().take_while(|c| !c.is_ascii_digit()).collect();
+                let prefix = prefix.trim();
+                let badge = (!prefix.is_empty()).then(|| prefix.to_string());
+                return (Some((n, badge)), None);
+            }
+        }
+    }
+    for t in tags {
+        if t.contains("免费") {
+            return (None, Some(t.clone()));
+        }
+    }
+    (None, None)
 }
 
 /// Send one chat request and return the aggregated assistant reply.
@@ -537,6 +679,29 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_credit_ratio_and_free_badges() {
+        assert_eq!(parse_price(&["0.80x".into()]), (Some((0.80, None)), None));
+        // A ratio with a leading word keeps the word as a badge.
+        assert_eq!(parse_price(&["限时优惠 0.01x".into()]), (Some((0.01, Some("限时优惠".into()))), None));
+        assert_eq!(parse_price(&["新上线 0.47x".into()]), (Some((0.47, Some("新上线".into()))), None));
+        assert_eq!(parse_price(&["小额免费".into()]), (None, Some("小额免费".into())));
+        assert_eq!(parse_price(&["0.05x".into()]), (Some((0.05, None)), None));
+        assert_eq!(parse_price(&["".into()]), (None, None));
+    }
+
+    /// The model key the menu returns is passed through unchanged, so picking
+    /// Kimi K3 vs K3.1 vs K3.1 Pro selects the right upstream model.
+    #[test]
+    fn model_keys_pass_through_and_aliases_fuzzy_map() {
+        assert_eq!(map_model("person-kimi-k3-261111"), "person-kimi-k3-261111");
+        assert_eq!(map_model("person-kimi-k3-1-pro-261111"), "person-kimi-k3-1-pro-261111");
+        assert_eq!(map_model("seed-lite-7b"), "seed-lite-7b");
+        assert_eq!(map_model("5"), "5");
+        assert_eq!(map_model("some other name"), "person-deepseek-v4-1-flash-261017");
+        assert_eq!(map_model(""), "person-deepseek-v4-1-flash-261017");
+    }
 
     #[test]
     fn renders_labelled_prompt_with_system_prefix() {
