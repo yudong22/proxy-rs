@@ -421,8 +421,17 @@ async fn doubao_quota(cred: &channels::DoubaoCredential) -> Result<(f64, f64)> {
     .await
     .map_err(|e| anyhow!(e))?;
     let data = v.get("data").cloned().unwrap_or(Value::Null);
+    // Amounts come back as strings and may carry thousands separators
+    // (`"2,342"`) — strip commas/spaces before parsing, or every account whose
+    // balance reaches four digits would silently fail to refresh.
     let num = |x: &Value| -> Option<f64> {
-        x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+        if let Some(n) = x.as_f64() {
+            return Some(n);
+        }
+        x.as_str().and_then(|s| {
+            let cleaned: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+            cleaned.parse().ok()
+        })
     };
     let remaining = data.get("quota_remaining_amount").and_then(&num);
     // Total = sum of every balance-usage window's total_amount (granted quota).
@@ -595,5 +604,27 @@ mod tests {
     fn no_daily_signin_task_is_none() {
         let detail = json!({ "data": { "tasks": [{ "task_kind": "watch" }] } });
         assert!(daily_signin_task(&detail).is_none());
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use serde_json::json;
+
+    #[test]
+    fn quota_amounts_parse_with_thousands_separators() {
+        // Mirrors the real shape: amounts are strings, and can reach four digits
+        // with commas ("2,342"). A bare f64 parse fails on those.
+        let num = |x: &serde_json::Value| -> Option<f64> {
+            if let Some(n) = x.as_f64() { return Some(n); }
+            x.as_str().and_then(|s| {
+                let cleaned: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+                cleaned.parse().ok()
+            })
+        };
+        assert_eq!(num(&json!("150")), Some(150.0));
+        assert_eq!(num(&json!("2,342")), Some(2342.0));
+        assert_eq!(num(&json!(200)), Some(200.0));
+        assert_eq!(num(&json!("")), None);
     }
 }
