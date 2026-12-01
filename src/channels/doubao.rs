@@ -137,7 +137,27 @@ pub fn discover() -> DiscoveryResult {
 
             let cookie_error = cookies.as_ref().err().cloned().unwrap_or_default();
             let cookie_list = cookies.clone().unwrap_or_default();
-            let valid = !ms_token.is_empty() && !cookie_list.is_empty();
+            // `msToken` is only a secondary client hint — the chat endpoint does
+            // not authenticate with it (verified: a request with an empty
+            // msToken still gets a real reply). Take it from Local Storage when
+            // present, else from the cookie jar, but never require it.
+            let ms_token = if ms_token.is_empty() {
+                cookie_list
+                    .iter()
+                    .find(|c| c.name == "msToken")
+                    .map(|c| c.value.clone())
+                    .unwrap_or_default()
+            } else {
+                ms_token
+            };
+            // The real signal of a usable login is the passport session cookie
+            // (`sessionid` / `sessionid_ss`) plus the account uid. Profiles that
+            // were added later may have no `msToken` yet but are fully logged in,
+            // so requiring msToken would wrongly hide them.
+            let has_session = cookie_list.iter().any(|c| {
+                matches!(c.name.as_str(), "sessionid" | "sessionid_ss") && !c.value.is_empty()
+            });
+            let valid = has_session && !uid.is_empty();
             let id = super::DoubaoCredential::id_for(if uid.is_empty() {
                 &ms_token[..ms_token.len().min(24)]
             } else {
@@ -146,12 +166,14 @@ pub fn discover() -> DiscoveryResult {
             let already = existing.iter().any(|c| c.id == id);
 
             let mut error = String::new();
-            if ms_token.is_empty() {
-                error = "未在 Local Storage 找到 msToken（客户端未登录？）".into();
-            } else if cookie_error.contains("Keychain") || cookie_error.contains("denied") {
+            if cookie_error.contains("Keychain") || cookie_error.contains("denied") {
                 error = "凭据已加密：请在弹出的系统对话框中允许访问钥匙串，然后重新检测".into();
             } else if !cookie_error.is_empty() {
                 error = cookie_error;
+            } else if !has_session {
+                error = "未找到有效的登录会话（sessionid），该账号可能未登录".into();
+            } else if uid.is_empty() {
+                error = "未识别到账号信息（Preferences 缺少 last_user）".into();
             }
 
             files.push(DetectedCredential {
@@ -248,8 +270,8 @@ pub fn import(paths: &[String]) -> serde_json::Value {
             errors.push(serde_json::json!({"path":path,"error":"未找到对应的检测结果，请重新检测"}));
             continue;
         };
-        if found.ms_token.is_empty() {
-            errors.push(serde_json::json!({"path":path,"error":"msToken 为空，无法导入"}));
+        if found.cookies.is_empty() {
+            errors.push(serde_json::json!({"path":path,"error":"未找到登录 cookie，无法导入"}));
             continue;
         }
         let id = super::DoubaoCredential::id_for(if found.uid.is_empty() {
