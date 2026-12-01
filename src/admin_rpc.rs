@@ -188,7 +188,7 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
         }
         "channels_account_checkin" => {
             let id = req_str(&args, "id")?;
-            admin::doubao_checkin(&id).await
+            crate::channels::batch::doubao_checkin(&id).await
         }
         // Channel-scoped model list + connectivity probe, driven by the
         // channel picker in 渠道账号管理 (so selecting a provider fetches *
@@ -328,13 +328,34 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
         // ── Account maintenance ─────────────────────────────────────────
         "wb_checkin_all" => {
             let client = reqwest::Client::new();
-            let report = crate::workbuddy_auth::batch_claim_daily_checkin_forced(&client).await;
-            let summary = format!(
-                "手动打卡完成: 共 {} 个账号，成功 {} 个，已打卡 {} 个，失败 {} 个",
-                report.total, report.success, report.already_checked_in, report.failed
-            );
-            state.logs.push("INFO", summary).await;
-            Ok(serde_json::to_value(&report).unwrap_or(Value::Null))
+            // One cross-provider run: WorkBuddy batch + Doubao daily sign-in.
+            let combined = crate::channels::batch::batch_checkin_all(&client).await;
+            state.logs.push("INFO", combined.summary.clone()).await;
+            // Doubao rows, appended to the WorkBuddy detail rows so the modal
+            // lists every account from one unified run.
+            let mut details = combined.wb_details.clone();
+            for row in &combined.doubao_details {
+                let st = match row.status.as_str() {
+                    "success" => crate::workbuddy_auth::CheckinStatus::Success,
+                    "already_checked_in" => crate::workbuddy_auth::CheckinStatus::AlreadyCheckedIn,
+                    "skipped" => continue, // no campaign on this account
+                    _ => crate::workbuddy_auth::CheckinStatus::Failed,
+                };
+                details.push(crate::workbuddy_auth::CheckinResult {
+                    id: row.id.clone(),
+                    label: row.label.clone(),
+                    status: st,
+                    message: row.message.clone(),
+                    raw: None,
+                });
+            }
+            Ok(json!({
+                "total": combined.total,
+                "success": combined.success,
+                "already_checked_in": combined.already,
+                "failed": combined.failed,
+                "details": details,
+            }))
         }
         "wb_checkin_single" => {
             let id = req_str(&args, "id")?;

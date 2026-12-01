@@ -66,11 +66,10 @@ pub async fn run_daily_checkin(
             continue;
         }
 
-        let report = workbuddy_auth::batch_claim_daily_checkin(&client).await;
-        let summary = format!(
-            "定时打卡完成: 共 {} 个账号，成功 {} 个，已打卡 {} 个，失败 {} 个",
-            report.total, report.success, report.already_checked_in, report.failed
-        );
+        // One entry point for both providers: WorkBuddy batch + Doubao daily
+        // sign-in. The scheduler no longer names a provider.
+        let report = crate::channels::batch::batch_checkin_all(&client).await;
+        let summary = report.summary.clone();
         logs.push("INFO", summary.clone()).await;
         publish(
             LOOP_CHECKIN,

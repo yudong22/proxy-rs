@@ -16,6 +16,7 @@ pub mod doubao;
 pub mod doubao_chat;
 pub mod doubao_credential;
 pub mod doubao_login;
+pub mod batch;
 pub mod store;
 pub mod types;
 pub mod workbuddy;

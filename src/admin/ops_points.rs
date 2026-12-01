@@ -12,7 +12,7 @@ pub async fn refresh_all_points(
     // button — so it also validates each Doubao account against its upstream
     // (a live probe), updating its last_error. That is Doubao's analogue of a
     // refresh: "is this login still usable?".
-    let doubao = crate::admin::refresh_doubao_accounts().await;
+    let doubao = crate::channels::batch::refresh_doubao_accounts().await;
     state
         .logs
         .push(
