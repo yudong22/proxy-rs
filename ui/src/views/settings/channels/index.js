@@ -92,18 +92,18 @@ async function fetchChannelModels() {
     if (!models.length) {
       container.innerHTML = '<span class="hint">未找到可用模型或当前渠道不支持模型列表查询</span>';
     } else {
-      // Doubao's list can be a built-in fallback when no account is usable;
-      // say which one so the ratios are read with the right caveat.
-      const note = res?.source === 'builtin'
-        ? '<div class="hint">当前无可用账号，显示内置模型清单（倍率可能不是最新）。</div>'
-        : '';
       const chips = models.map(m => {
         const ratio = m.points_ratio == null ? '' : ` <small class="ratio">×${Number(m.points_ratio).toFixed(2)}</small>`;
         const badge = m.free_badge ? ` <small class="badge">${m.free_badge}</small>` : '';
         const name = m.name && m.name !== m.id ? ` <small>(${m.name})</small>` : '';
         return html`<span class="model-chip" title="${m.id}">${raw(`${m.id}${name}${ratio}${badge}`)}</span>`;
       }).join('');
-      container.innerHTML = raw(note) + chips;
+      // Build one HTML fragment and assign once. Concatenating a `raw()`
+      // (Raw object) with a string stringifies it to "[object Object]".
+      const noteHtml = res?.source === 'builtin'
+        ? '<div class="hint">当前无可用账号，显示内置模型清单（倍率可能不是最新）。</div>'
+        : '';
+      container.innerHTML = html`${raw(noteHtml + chips)}`;
     }
   } catch (e) {
     container.innerHTML = html`<span class="hint err">拉取失败: ${e}</span>`;
