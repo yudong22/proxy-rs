@@ -35,7 +35,6 @@ impl ChannelId {
 
 /// One scanned credential file/entry, as shown in the UI's discovery table.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 pub struct DetectedCredential {
     /// Opaque channel-local path/key. Never a token; used only as the identity
     /// of a discovery row when the operator asks to import it.
@@ -56,7 +55,6 @@ pub struct DetectedCredential {
 
 /// One candidate directory scanned for credentials.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 pub struct ScannedDir {
     pub path: String,
     pub exists: bool,
@@ -65,7 +63,6 @@ pub struct ScannedDir {
 
 /// The full response of a `channels_discover` call.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 pub struct DiscoveryResult {
     pub channel: String,
     pub dirs: Vec<ScannedDir>,
@@ -78,7 +75,6 @@ pub struct DiscoveryResult {
 
 /// One entry in the channel picker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChannelInfo {
     pub id: String,
     pub display_name: String,
@@ -115,5 +111,43 @@ mod tests {
     fn masking_keeps_only_the_edges() {
         assert_eq!(mask_uid("12345678"), "***");
         assert_eq!(mask_uid("1234567890"), "1234…7890");
+    }
+
+    /// The settings UI reads these payloads in snake_case (`valid_count`,
+    /// `already_imported`, …). A `camelCase` rename here silently produced
+    /// "检测到 0 个有效登录态" while rows still showed 可导入 — pin the keys.
+    #[test]
+    fn discovery_payload_is_snake_case_for_the_ui() {
+        let result = DiscoveryResult {
+            channel: "doubao".into(),
+            valid_count: 1,
+            preview_token: "t".into(),
+            files: vec![DetectedCredential {
+                valid: true,
+                already_imported: false,
+                file_name: "f".into(),
+                uid_masked: "u".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&result).unwrap();
+        for key in ["valid_count", "preview_token", "importable_count"] {
+            assert!(v.get(key).is_some(), "missing {key}: {v}");
+            assert!(v.get("validCount").is_none());
+        }
+        let file = &v["files"][0];
+        for key in ["already_imported", "file_name", "uid_masked", "mtime_ms"] {
+            assert!(file.get(key).is_some(), "missing {key}: {file}");
+        }
+        let info = serde_json::to_value(ChannelInfo {
+            id: "x".into(),
+            display_name: "X".into(),
+            enabled: true,
+            auth_hint: "h".into(),
+        })
+        .unwrap();
+        assert!(info.get("display_name").is_some());
+        assert!(info.get("auth_hint").is_some());
     }
 }
