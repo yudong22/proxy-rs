@@ -7,6 +7,43 @@
 
 use super::*;
 
+/// Build the outbound header map for a Doubao Work credential (pure; tested).
+///
+/// A Doubao login state is an `msToken` plus the browser cookies the client
+/// carried. The desktop client sends the token as `Authorization: Bearer` and
+/// the session cookies in a single `Cookie` header, with its own product
+/// User-Agent. No WorkBuddy fingerprint header and no `x-api-key` is ever
+/// inserted — the same "never mirror a login token into an API key" rule the
+/// WorkBuddy credential path enforces.
+///
+/// Kept ready (unit-tested) for the Doubao pool routing follow-up: the proxy's
+/// credential pool currently carries WorkBuddy identities only, so nothing in
+/// the live forwarding loop calls this yet.
+#[allow(dead_code)]
+pub(crate) fn doubao_auth_headers(cred: &crate::channels::DoubaoCredential) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut put = |name: &'static str, value: String| {
+        if let Ok(v) = HeaderValue::from_str(&value) {
+            headers.insert(HeaderName::from_static(name), v);
+        }
+    };
+    put(
+        "authorization",
+        format!("Bearer {}", cred.bearer()),
+    );
+    let cookie = cred.cookie_header();
+    if !cookie.is_empty() {
+        put("cookie", cookie);
+    }
+    put(
+        "user-agent",
+        crate::channels::doubao::DOUBAO_WORK_USER_AGENT.to_string(),
+    );
+    // Ensure no API-key header can ever ride along.
+    headers.remove("x-api-key");
+    headers
+}
+
 /// Attach the upstream authentication + CLI fingerprint headers.
 ///
 /// For the WorkBuddy/CodeBuddy flavor we mirror the official client's request

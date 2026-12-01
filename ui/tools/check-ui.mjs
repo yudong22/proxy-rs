@@ -73,6 +73,7 @@ const CASCADE = [
   'view-sessions-transcript.css',
   // was workbuddy.css
   'wb-pool.css',
+  'channels.css',
   'wb-qr.css',
   'wb-report.css',
   // Tailwind utilities. Last, so a utility on an element beats a component

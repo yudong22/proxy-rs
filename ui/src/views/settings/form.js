@@ -271,9 +271,30 @@ export function renderSettings() {
     <div id="client-account-list" class="wb-credential-list"></div>
   `);
 
+  const channels = section('channels', '渠道账号管理 (扫描本机登录态 / 账号池)', html`
+    <p class="hint">
+      选择渠道后点「重新检测」列出本机已登录的账号；勾选需要导入的账号后点「一键导入」。
+      扫描只读取本机登录态文件，<b>不需要启动对应客户端</b>；导入后账号进入池，可按渠道启用/禁用/测试/删除。
+    </p>
+    <div class="channel-toolbar">
+      <select id="channel-select" class="log-input"></select>
+      <button type="button" class="btn btn-small btn-primary" id="btn-channel-discover">重新检测</button>
+      <button type="button" class="btn btn-small" id="btn-channel-import-all">一键导入</button>
+      <input type="hidden" id="channel-preview-token">
+    </div>
+    <div class="channel-hint hint" id="channel-auth-hint"></div>
+    <div class="channel-custom">
+      <input type="text" id="channel-auth-dir" class="log-input" placeholder="可选：自定义登录文件/目录路径">
+    </div>
+    <div id="channel-detected" class="channel-detected"></div>
+    <h4 class="channel-subhead">已导入账号</h4>
+    <div id="channel-accounts" class="wb-credential-list"></div>
+  `);
+
   root.innerHTML = html`
     <form id="settings-form" class="settings-form">
       ${raw(identityPool)}
+      ${raw(channels)}
       ${raw(clientAccounts)}
       ${raw(provider)}
       ${raw(claude)}
