@@ -184,3 +184,155 @@ fn truncate_text(s: &str, max: usize) -> String {
     let body: String = s.chars().take(max).collect();
     if s.chars().count() > max { format!("{body}…") } else { body }
 }
+
+/// Probe the configured (WorkBuddy/gateway) upstream with a trivial streaming
+/// request. Mirrors the settings page's "测试连接" so the channel picker can run
+/// the exact same check without depending on the admin_rpc module.
+async fn probe_workbuddy() -> Result<Value> {
+    let started = std::time::Instant::now();
+    let settings = crate::settings::GuiSettings::load();
+    let presets = crate::providers::builtin_presets();
+    let url = settings.chat_url(&presets);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_default();
+    let model = if settings.completion_model.trim().is_empty() {
+        "hy4std".to_string()
+    } else {
+        settings.completion_model.trim().to_string()
+    };
+    let body = json!({
+        "model": model,
+        "max_tokens": 8,
+        "stream": true,
+        "messages": [{ "role": "user", "content": "ping" }],
+    });
+    let resp = client
+        .post(&url)
+        .bearer_auth(&settings.api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| anyhow!("连接上游失败: {e}"))?;
+    let status = resp.status();
+    let ms = started.elapsed().as_millis() as u64;
+    let body_text = resp.text().await.unwrap_or_default();
+    let ok = status.is_success();
+    let detail = if ok {
+        format!("上游流式响应正常 · {} · {} ms", status.as_u16(), ms)
+    } else {
+        format!(
+            "HTTP {} · {} ms · {}",
+            status.as_u16(),
+            ms,
+            crate::util::truncate(body_text.trim(), 300)
+        )
+    };
+    Ok(json!({
+        "ok": ok,
+        "detail": detail,
+        "status": status.as_u16(),
+        "url": url,
+        "latency_ms": ms,
+    }))
+}
+
+/// Curated Doubao Work chat models, keyed by the friendly name the UI shows.
+///
+/// Doubao's desktop endpoint has no OpenAI-style `/models` list; the model is
+/// chosen by a per-conversation `model_item_key`, and several friendly names
+/// map onto the same upstream key. This list mirrors [`doubao_chat::map_model`]
+/// so "拉取可用模型" for the Doubao channel returns something real instead of
+/// attempting (and failing) a WorkBuddy `/v3/config` call.
+fn doubao_models() -> Vec<Value> {
+    vec![
+        json!({ "id": "doubao-seed", "name": "豆包 Seed（默认）" }),
+        json!({ "id": "doubao-seed-lite", "name": "豆包 Seed Lite（更快）" }),
+        json!({ "id": "doubao-kimi", "name": "Kimi（经由豆包工作）" }),
+    ]
+}
+
+/// Fetch the model list for one channel (the channel picker drives this, so
+/// switching provider in 渠道账号管理 fetches *that* provider's models).
+pub async fn fetch_models(channel: &str) -> Result<Value> {
+    let id = ChannelId::parse(channel).ok_or_else(|| anyhow!("未知渠道: {channel}"))?;
+    match id {
+        ChannelId::Workbuddy => {
+            let settings = crate::settings::GuiSettings::load();
+            let preset = settings.models_preset();
+            let client = reqwest::Client::new();
+            let models = crate::providers::fetch_models(&client, &preset, &settings.api_key)
+                .await
+                .map_err(|e| anyhow!("拉取模型失败: {e}"))?;
+            Ok(json!({ "models": models }))
+        }
+        // Doubao has no discoverable list; return the curated set.
+        ChannelId::Doubao => Ok(json!({ "models": doubao_models() })),
+    }
+}
+
+/// Test the *channel's* upstream connectivity (not a single account) with a
+/// minimal live request. WorkBuddy reuses the gateway probe; Doubao sends one
+/// short chat through its first usable credential.
+pub async fn test_connection(channel: &str) -> Result<Value> {
+    let id = ChannelId::parse(channel).ok_or_else(|| anyhow!("未知渠道: {channel}"))?;
+    let started = std::time::Instant::now();
+    match id {
+        ChannelId::Workbuddy => probe_workbuddy().await,
+        ChannelId::Doubao => {
+            let Some(cred) = channels::first_usable() else {
+                return Ok(json!({
+                    "ok": false,
+                    "detail": "豆包账号池中没有可用账号（请先导入或扫码登录）",
+                    "latency_ms": started.elapsed().as_millis() as u64,
+                }));
+            };
+            let req = crate::models::openai::OpenAIRequest {
+                model: String::new(),
+                messages: vec![crate::models::openai::Message {
+                    role: "user".into(),
+                    content: Some(crate::models::openai::MessageContent::Text("ping".into())),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                }],
+                max_tokens: Some(8),
+                max_completion_tokens: None,
+                temperature: None,
+                top_p: None,
+                stop: None,
+                stream: None,
+                stream_options: None,
+                tools: None,
+                tool_choice: None,
+                extra: Default::default(),
+            };
+            match crate::channels::doubao_chat::chat(&reqwest::Client::new(), &cred, &req).await {
+                Ok(resp) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    let text = resp
+                        .choices
+                        .first()
+                        .and_then(|c| c.message.content.as_deref())
+                        .unwrap_or("");
+                    Ok(json!({
+                        "ok": true,
+                        "detail": format!("豆包上游响应正常 · {} · {} ms", truncate_text(text.trim(), 40), ms),
+                        "latency_ms": ms,
+                        "account": cred.nickname,
+                    }))
+                }
+                Err(e) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    Ok(json!({
+                        "ok": false,
+                        "detail": format!("{} · {} ms", e, ms),
+                        "latency_ms": ms,
+                    }))
+                }
+            }
+        }
+    }
+}

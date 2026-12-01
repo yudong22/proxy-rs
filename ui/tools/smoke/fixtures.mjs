@@ -209,6 +209,9 @@ const MOCK = {
   wb_growth_preview: { tasks: [], energy: 13, earnable: 800 },
   fetch_models: { models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
   test_upstream: { ok: true, detail: '上游流式响应正常' },
+  // Channel-scoped model list / connectivity probe (渠道账号管理 picker).
+  channels_fetch_models: { models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
+  channels_test_connection: { ok: true, detail: '上游流式响应正常' },
   wb_oauth_start: { state: 'abc', auth_url: 'https://example.test/auth', qr_svg: '<svg id="qrsvg"></svg>' },
   wb_oauth_poll: { status: 'success', credential: { label: '新扫码账号' } },
   pool_export: {

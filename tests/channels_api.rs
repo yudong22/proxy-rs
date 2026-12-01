@@ -113,6 +113,30 @@ fn channel_list_names_both_providers() {
     assert!(ids.contains(&"doubao".to_string()));
 }
 
+/// The channel picker drives model discovery: Doubao has no OpenAI `/models`
+/// endpoint, so its list is the curated set — never an empty "supports nothing"
+/// reply, and never a WorkBuddy `/v3/config` call.
+#[tokio::test]
+async fn doubao_channel_returns_curated_models() {
+    let iso = isolate("doubao-models");
+    let out = proxy_rs::admin::fetch_models("doubao").await.unwrap();
+    let models = out.get("models").and_then(|m| m.as_array()).unwrap();
+    assert!(!models.is_empty(), "doubao must return a curated model list: {out}");
+    assert!(models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some("doubao-seed")));
+    drop(iso);
+}
+
+/// With an empty Doubao pool, the connectivity probe is an honest "no usable
+/// account" rather than a panic or a bare error.
+#[tokio::test]
+async fn doubao_connection_reports_no_account_without_a_pool() {
+    let iso = isolate("doubao-conn-empty");
+    let out = proxy_rs::admin::test_connection("doubao").await.unwrap();
+    assert_eq!(out.get("ok").and_then(|v| v.as_bool()), Some(false));
+    assert!(out.get("detail").and_then(|v| v.as_str()).unwrap_or("").contains("没有可用账号"));
+    drop(iso);
+}
+
 // Silence the unused-import warning when this file is compiled alone.
 #[allow(dead_code)]
 fn _touch() {

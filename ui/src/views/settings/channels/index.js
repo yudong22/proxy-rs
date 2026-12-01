@@ -4,7 +4,7 @@
  * login files, import selected entries, manage the imported accounts.
  */
 
-import { $ } from '../../../core/dom.js';
+import { $, html, raw } from '../../../core/dom.js';
 import { invoke } from '../../../core/ipc.js';
 import { toast } from '../../../components/toast.js';
 import { loadChannelPicker, renderDetected, renderAccounts } from './discover.js';
@@ -20,6 +20,12 @@ export async function initChannels() {
 function initButtons() {
   $('#btn-channel-qr')?.addEventListener('click', () => {
     void startDoubaoQrLogin();
+  });
+  $('#btn-channel-models')?.addEventListener('click', () => {
+    void fetchChannelModels();
+  });
+  $('#btn-channel-test-connection')?.addEventListener('click', () => {
+    void testChannelConnection();
   });
   $('#btn-channel-discover')?.addEventListener('click', async () => {
     const channel = $('#channel-select')?.value || 'workbuddy';
@@ -63,7 +69,73 @@ function initButtons() {
     const input = $('#channel-auth-dir');
     if (input) input.value = '';
     void refreshAccounts();
+    // Model list / test result belong to one channel — clear them so the
+    // readout never shows a different provider's data.
+    const models = $('#channel-models-container');
+    if (models) models.innerHTML = '';
+    const result = $('#channel-test-result');
+    if (result) { result.textContent = ''; result.className = 'test-result'; }
   });
+}
+
+/** Fetch the model list for the channel currently selected in the picker. */
+async function fetchChannelModels() {
+  const channel = $('#channel-select')?.value || 'workbuddy';
+  const container = $('#channel-models-container');
+  if (!container) return;
+  container.innerHTML = '<span class="hint">正在拉取模型列表中...</span>';
+  const btn = $('#btn-channel-models');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await invoke('channels_fetch_models', { channel });
+    const models = res?.models || [];
+    if (!models.length) {
+      container.innerHTML = '<span class="hint">未找到可用模型或当前渠道不支持模型列表查询</span>';
+    } else {
+      container.innerHTML = models.map(m => {
+        const ratio = m.points_ratio == null ? '' : ` <small class="ratio">×${Number(m.points_ratio).toFixed(2)}</small>`;
+        const badge = m.free_badge ? ` <small class="badge">${m.free_badge}</small>` : '';
+        const name = m.name && m.name !== m.id ? ` <small>(${m.name})</small>` : '';
+        return html`<span class="model-chip" title="${m.id}">${raw(`${m.id}${name}${ratio}${badge}`)}</span>`;
+      }).join('');
+    }
+  } catch (e) {
+    container.innerHTML = html`<span class="hint err">拉取失败: ${e}</span>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** Probe the current channel's upstream connectivity. */
+async function testChannelConnection() {
+  const channel = $('#channel-select')?.value || 'workbuddy';
+  const result = $('#channel-test-result');
+  if (!result) return;
+  result.className = 'test-result';
+  result.textContent = '正在测试上游连接...';
+  const btn = $('#btn-channel-test-connection');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await invoke('channels_test_connection', { channel });
+    const detail =
+      typeof res?.detail === 'string' && res.detail.trim()
+        ? res.detail
+        : typeof res?.status === 'number'
+          ? `HTTP ${res.status}`
+          : '上游未返回诊断信息';
+    if (res?.ok) {
+      result.className = 'test-result ok';
+      result.textContent = `✓ 连通性测试通过 (${detail})`;
+    } else {
+      result.className = 'test-result err';
+      result.textContent = `✗ 测试异常: ${detail}`;
+    }
+  } catch (e) {
+    result.className = 'test-result err';
+    result.textContent = `✗ 连接失败: ${e}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 /** Refresh the account table for the currently selected channel. */

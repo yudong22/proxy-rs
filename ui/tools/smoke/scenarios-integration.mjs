@@ -50,8 +50,8 @@ export async function checkPaletteAndOAuth(ctx) {
     returnByValue: true,
     expression: `(() => ({
       paletteOnSettings: window.location.hash === '#settings',
-      testUpstreamText: document.querySelector('#settings-test-result')?.textContent,
-      testUpstreamClass: document.querySelector('#settings-test-result')?.className,
+      testUpstreamText: document.querySelector('#channel-test-result')?.textContent,
+      testUpstreamClass: document.querySelector('#channel-test-result')?.className,
       qrModalActive: document.querySelector('#request-modal-overlay')?.classList.contains('active'),
       qrSvgInjected: Boolean(document.querySelector('#wb-qr-target svg')),
       pollStatus: document.querySelector('#wb-qr-poll-status')?.textContent?.trim(),

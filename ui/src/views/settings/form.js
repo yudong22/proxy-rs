@@ -46,13 +46,6 @@ export function renderSettings() {
       <button type="button" class="btn btn-small btn-primary" id="btn-wb-key-add">＋ 添加密钥</button>
       <button type="button" class="btn btn-small btn-show-hide" id="btn-wb-key-visibility">显示</button>
     </div>
-    <div class="actions-row form-actions">
-      <button type="button" class="btn btn-small" id="btn-fetch-models">🔍 拉取可用模型</button>
-      <button type="button" class="btn btn-small" id="btn-test-upstream-settings">⚡️ 测试连接</button>
-    </div>
-    <!-- Connection test result renders here, on the settings page itself. -->
-    <div class="test-result" id="settings-test-result"></div>
-    <div id="models-container" class="models-container"></div>
   `, { open: true });
 
   const claude = section('claude', 'Claude Code 一键写入 (~/.claude/settings.json)', html`
@@ -281,8 +274,12 @@ export function renderSettings() {
       <button type="button" class="btn btn-small btn-primary" id="btn-channel-discover">重新检测</button>
       <button type="button" class="btn btn-small" id="btn-channel-import-all">一键导入</button>
       <button type="button" class="btn btn-small" id="btn-channel-qr" title="用豆包 App 扫码登录并加入账号（无需桌面客户端）">📱 扫码登录</button>
+      <button type="button" class="btn btn-small" id="btn-channel-models" title="拉取当前渠道的可用模型">🔍 拉取可用模型</button>
+      <button type="button" class="btn btn-small" id="btn-channel-test-connection" title="测试当前渠道的上游连通性">⚡️ 测试连接</button>
       <input type="hidden" id="channel-preview-token">
     </div>
+    <div class="test-result" id="channel-test-result"></div>
+    <div id="channel-models-container" class="models-container"></div>
     <div class="channel-hint hint" id="channel-auth-hint"></div>
     <div class="channel-custom">
       <input type="text" id="channel-auth-dir" class="log-input" placeholder="可选：自定义登录文件/目录路径">

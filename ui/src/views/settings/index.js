@@ -12,7 +12,6 @@ import { renderSettings } from './form.js';
 import { loadSettings, loadCodexConfig } from './load.js';
 import {
   saveSettings,
-  fetchModels,
   applyClaudeConfig,
   applyCodexConfig,
   testUpstream,
@@ -29,13 +28,9 @@ export { renderSettings, loadSettings, testUpstream, refreshSectionBadges };
 /** Wire every control in the settings form. Called once, from main.js. */
 export function initSettings() {
   $('#btn-save-settings')?.addEventListener('click', saveSettings);
-  $('#btn-fetch-models')?.addEventListener('click', fetchModels);
   $('#btn-apply-claude-config')?.addEventListener('click', applyClaudeConfig);
   $('#btn-apply-codex-config')?.addEventListener('click', applyCodexConfig);
   $('#btn-apply-dsh-config')?.addEventListener('click', applyDshConfig);
-  $('#btn-test-upstream-settings')?.addEventListener('click', () => {
-    testUpstream($('#settings-test-result'));
-  });
 
   // Keep the "已修改" badges in step with the form as it is edited. `input`
   // covers typing and pasting; `change` covers selects and checkboxes.

@@ -37,8 +37,9 @@ const actions = [
     kbd: 'T',
     run: async () => {
       switchTab('settings');
-      const { testUpstream } = await import('./settings/index.js');
-      testUpstream($('#settings-test-result'));
+      // Connectivity is now channel-scoped: probe whatever channel the
+      // 渠道账号管理 picker is on.
+      $('#btn-channel-test-connection')?.click();
     },
   },
   { label: '清空日志记录', kbd: 'C', run: () => $('#btn-clear-logs')?.click() },

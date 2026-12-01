@@ -3,7 +3,7 @@
  * (Claude Code / Codex), and the upstream connectivity probe.
  */
 
-import { $, html, raw } from '../../core/dom.js';
+import { $ } from '../../core/dom.js';
 import { invoke } from '../../core/ipc.js';
 import { refreshStatus } from '../overview.js';
 import { captureBaseline, captureSectionBaseline, refreshSectionBadges } from './badges.js';
@@ -49,49 +49,6 @@ export async function saveSettings() {
   } catch (err) {
     statusEl.className = 'save-status err';
     statusEl.textContent = '✗ 保存失败: ' + err;
-  }
-}
-
-/**
- * Build a model chip's inner label: id, optional name, the per-model 积分 ratio
- * (e.g. `×0.29`) and an upstream free badge (e.g. `夜间免费`). Free / zero-ratio
- * models read as `×0` so the cost is obvious at a glance.
- *
- * `html`/`raw` are the caller-provided render helpers (imported from their
- * module); passing them in keeps this pure rather than reaching into globals.
- */
-export function modelChipLabel(m, { html, raw }) {
-  const ratio = m.points_ratio;
-  const ratioTxt = ratio == null ? '' : ` <small class="ratio">×${Number(ratio).toFixed(2)}</small>`;
-  const badge = m.free_badge ? ` <small class="badge">${m.free_badge}</small>` : '';
-  const nameTxt = m.name && m.name !== m.id ? ` <small>(${m.name})</small>` : '';
-  return raw(`${m.id}${nameTxt}${ratioTxt}${badge}`);
-}
-
-/** Fetch the provider's model list and offer each as a clickable chip. */
-export async function fetchModels() {
-  const container = $('#models-container');
-  container.innerHTML = '<span class="hint">正在拉取模型列表中...</span>';
-  try {
-    const res = await invoke('fetch_models');
-    if (res?.models?.length) {
-      container.innerHTML = res.models.map(m => html`
-        <span class="model-chip" title="点击填入主模型" data-model="${m.id}">${
-          modelChipLabel(m, { html, raw })
-        }</span>`).join('');
-
-      for (const chip of container.querySelectorAll('.model-chip')) {
-        chip.addEventListener('click', () => {
-          const id = chip.dataset.model;
-          $('#setting-claude-model').value = id;
-          $('#setting-claude-sonnet').value = id;
-        });
-      }
-    } else {
-      container.innerHTML = '<span class="hint">未找到可用模型或当前提供商不支持模型列表查询</span>';
-    }
-  } catch (err) {
-    container.innerHTML = html`<span class="hint err">拉取失败: ${err}</span>`;
   }
 }
 

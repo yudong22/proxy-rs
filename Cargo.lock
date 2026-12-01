@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-rs"
-version = "3.8.0"
+version = "3.9.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-rs-gui"
-version = "3.8.0"
+version = "3.9.0"
 dependencies = [
  "anyhow",
  "axum",

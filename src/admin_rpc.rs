@@ -186,6 +186,17 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
             let prompt = opt_str(&args, "prompt");
             admin::test(&channel, &id, model.as_deref(), prompt.as_deref()).await
         }
+        // Channel-scoped model list + connectivity probe, driven by the
+        // channel picker in 渠道账号管理 (so selecting a provider fetches *
+        // that* provider's models / tests its connection).
+        "channels_fetch_models" => {
+            let channel = req_str(&args, "channel")?;
+            admin::fetch_models(&channel).await
+        }
+        "channels_test_connection" => {
+            let channel = req_str(&args, "channel")?;
+            admin::test_connection(&channel).await
+        }
         // ── Doubao scan-QR login ────────────────────────────────────────
         "channels_qr_start" => state.doubao_qr.start().await,
         "channels_qr_poll" => {
