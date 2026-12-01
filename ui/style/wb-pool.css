@@ -212,6 +212,22 @@
   border: 1px solid var(--identity-key-border);
 }
 
+.wb-type-doubao {
+  background: var(--identity-doubao-tint);
+  color: var(--identity-doubao);
+  border: 1px solid var(--identity-doubao-border);
+}
+
+/* Separator introducing the Doubao block within the merged 账号池. */
+.wb-pool-source-sep {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 14px 0 6px;
+  font-size: 12px;
+  color: var(--text-muted, #888);
+}
+
 .wb-key-add-row {
   display: flex;
   align-items: center;

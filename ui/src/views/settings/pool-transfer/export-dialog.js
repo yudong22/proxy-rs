@@ -118,16 +118,19 @@ async function fillExportSource() {
 
   if (!counts) return;
   try {
-    const [credsRes, keysRes] = await Promise.all([
+    const [credsRes, keysRes, doubaoRes] = await Promise.all([
       invoke('wb_credentials_list'),
       invoke('api_keys_list'),
+      invoke('channels_accounts_list', { channel: 'doubao' }).catch(() => ({ accounts: [] })),
     ]);
     const c = (credsRes?.credentials || []).length;
     const k = (keysRes?.keys || []).length;
-    counts.textContent = `账号 ${c} 个、密钥 ${k} 个`;
+    const d = (doubaoRes?.accounts || []).length;
+    const doubaoTxt = d ? `、豆包账号 ${d} 个` : '';
+    counts.textContent = `账号 ${c} 个、密钥 ${k} 个${doubaoTxt}`;
     // Colour it as a problem only in the case the export would be useless.
-    counts.classList.toggle('wb-tone-err', c === 0 && k === 0);
-    if (c === 0 && k === 0) {
+    counts.classList.toggle('wb-tone-err', c === 0 && k === 0 && d === 0);
+    if (c === 0 && k === 0 && d === 0) {
       counts.textContent += '（本机身份池为空，导出的文件将不含任何账号）';
     }
   } catch {

@@ -8,19 +8,27 @@ pub async fn refresh_all_points(
 ) -> Result<Value> {
     let report = workbuddy_auth::refresh_all_points(&state.client).await;
     let known = report.results.iter().filter(|r| r.points.is_some()).count();
+    // Doubao has no point balance, but "刷新全部积分" is the pool-wide refresh
+    // button — so it also validates each Doubao account against its upstream
+    // (a live probe), updating its last_error. That is Doubao's analogue of a
+    // refresh: "is this login still usable?".
+    let doubao = crate::admin::refresh_doubao_accounts().await;
     state
         .logs
         .push(
             "INFO",
             format!(
-                "已刷新身份池积分: 共 {} 个（账号+密钥），{} 个读取成功",
+                "已刷新身份池积分: 共 {} 个（账号+密钥），{} 个读取成功；豆包账号 {} 个，{} 个可用",
                 report.results.len(),
-                known
+                known,
+                doubao.total,
+                doubao.ok,
             ),
         )
         .await;
     Ok(json!({
         "results": report.results,
+        "doubao": { "total": doubao.total, "ok": doubao.ok },
         "current_identity": current_identity_summary(),
     }))
 }

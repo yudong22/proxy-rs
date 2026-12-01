@@ -344,35 +344,9 @@ pub async fn test_connection(channel: &str) -> Result<Value> {
                     "latency_ms": started.elapsed().as_millis() as u64,
                 }));
             };
-            let req = crate::models::openai::OpenAIRequest {
-                model: String::new(),
-                messages: vec![crate::models::openai::Message {
-                    role: "user".into(),
-                    content: Some(crate::models::openai::MessageContent::Text("ping".into())),
-                    reasoning_content: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                }],
-                max_tokens: Some(8),
-                max_completion_tokens: None,
-                temperature: None,
-                top_p: None,
-                stop: None,
-                stream: None,
-                stream_options: None,
-                tools: None,
-                tool_choice: None,
-                extra: Default::default(),
-            };
-            match crate::channels::doubao_chat::chat(&reqwest::Client::new(), &cred, &req, None).await {
-                Ok(resp) => {
+            match probe_doubao_cred(&cred).await {
+                Ok(text) => {
                     let ms = started.elapsed().as_millis() as u64;
-                    let text = resp
-                        .choices
-                        .first()
-                        .and_then(|c| c.message.content.as_deref())
-                        .unwrap_or("");
                     Ok(json!({
                         "ok": true,
                         "detail": format!("豆包上游响应正常 · {} · {} ms", truncate_text(text.trim(), 40), ms),
@@ -391,4 +365,80 @@ pub async fn test_connection(channel: &str) -> Result<Value> {
             }
         }
     }
+}
+
+/// One short live chat through a specific Doubao credential; returns its reply
+/// text on success. Used as Doubao's "refresh/test" probe.
+async fn probe_doubao_cred(cred: &channels::DoubaoCredential) -> Result<String> {
+    let req = crate::models::openai::OpenAIRequest {
+        model: String::new(),
+        messages: vec![crate::models::openai::Message {
+            role: "user".into(),
+            content: Some(crate::models::openai::MessageContent::Text("ping".into())),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }],
+        max_tokens: Some(8),
+        max_completion_tokens: None,
+        temperature: None,
+        top_p: None,
+        stop: None,
+        stream: None,
+        stream_options: None,
+        tools: None,
+        tool_choice: None,
+        extra: Default::default(),
+    };
+    let resp = crate::channels::doubao_chat::chat(&reqwest::Client::new(), cred, &req, None)
+        .await
+        .map_err(|e| anyhow!(e))?;
+    Ok(resp
+        .choices
+        .first()
+        .and_then(|c| c.message.content.clone())
+        .unwrap_or_default())
+}
+
+/// Result of refreshing every Doubao account.
+pub struct DoubaoRefresh {
+    pub total: usize,
+    pub ok: usize,
+}
+
+/// Probe every enabled Doubao account and persist its last_error. This is the
+/// Doubao analogue of "刷新积分" — there is no point balance, so the pool-wide
+/// refresh validates the login instead, which is what actually goes stale.
+pub async fn refresh_doubao_accounts() -> DoubaoRefresh {
+    let mut items = channels::load_doubao_credentials();
+    let mut total = 0usize;
+    let mut ok = 0usize;
+    let mut changed = false;
+    for cred in items.iter_mut() {
+        if !cred.enabled {
+            continue;
+        }
+        total += 1;
+        match probe_doubao_cred(cred).await {
+            Ok(_) => {
+                ok += 1;
+                if !cred.last_error.is_empty() {
+                    cred.last_error.clear();
+                    changed = true;
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if cred.last_error != msg {
+                    cred.last_error = msg;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        let _ = channels::save_doubao_credentials(&items);
+    }
+    DoubaoRefresh { total, ok }
 }

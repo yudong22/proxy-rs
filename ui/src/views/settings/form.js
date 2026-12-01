@@ -261,8 +261,7 @@ export function renderSettings() {
       <input type="text" id="channel-auth-dir" class="log-input" placeholder="可选：自定义登录文件/目录路径">
     </div>
     <div id="channel-detected" class="channel-detected"></div>
-    <h4 class="channel-subhead">已导入账号</h4>
-    <div id="channel-accounts" class="wb-credential-list"></div>
+    <p class="hint">导入的豆包账号已合并到上方「身份池」统一显示与管理（带「豆包」标签）。</p>
   `);
 
   root.innerHTML = html`

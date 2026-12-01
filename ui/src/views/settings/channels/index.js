@@ -10,6 +10,7 @@ import { toast } from '../../../components/toast.js';
 import { loadChannelPicker, renderDetected, renderAccounts } from './discover.js';
 import { initAccountActions } from './accounts.js';
 import { startDoubaoQrLogin } from './qr-login.js';
+import { renderIdentityPool } from '../credential-pool.js';
 
 export async function initChannels() {
   initButtons();
@@ -180,4 +181,7 @@ export async function refreshAccounts() {
     renderAccounts([]);
     toast('账号列表加载失败: ' + e, 'error');
   }
+  // Imported accounts now live in the merged 身份池; repaint it so a fresh
+  // Doubao import (or scan) shows up there immediately.
+  void renderIdentityPool();
 }
