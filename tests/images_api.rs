@@ -896,3 +896,268 @@ async fn fan_out_calls_overlap_in_time() {
         "concurrent calls must not serialize (took {elapsed:?})"
     );
 }
+
+// ── Video task ownership across an account switch ─────────────────────────
+//
+// A video is a *handle*, not a request: the vendor binds a task to the account
+// that submitted it and answers any other account with
+// `403 {"code":10085,"msg":"Not authorized to access this task"}`. This gateway
+// used to resolve the polling identity as "the pool's current default", so an
+// account switch between submit and poll lost a video that had already been paid
+// for. Captured from this gateway's own log on 2026-12-01:
+//
+//   11:45:33 queued task=1312831544-minimax_video_h3-…
+//   11:53:08 GET …/1312831544-… failed: 403 code=10085 Not authorized to access this task
+//
+// These tests pin the fix: the submitting account is remembered and every later
+// poll is pinned to it.
+
+/// A vendor that binds each task to the `Authorization` header that created it
+/// and refuses polls from any other account — the real vendor's behaviour.
+///
+/// Returns the base URL plus counters, so a test can assert *which* account
+/// served each call rather than only the status.
+async fn spawn_owner_binding_vendor() -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let addr = listener.local_addr().expect("local addr");
+    let submits = Arc::new(AtomicUsize::new(0));
+    let owners: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let counter = submits.clone();
+    let owners_for_task = owners.clone();
+
+    tokio::spawn(async move {
+        let mut task_owner: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 256 * 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+
+            // Who is asking? The tests name their credentials "token-<id>".
+            let caller = request
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .and_then(|line| line.split("Bearer ").nth(1))
+                .map(|token| token.trim().to_string())
+                .unwrap_or_default();
+
+            let (status_line, body) = if request.starts_with("POST /v2/videos/generations") {
+                let id = format!("task-{}", counter.fetch_add(1, Ordering::SeqCst));
+                task_owner.insert(id.clone(), caller.clone());
+                owners_for_task.lock().unwrap().push(caller);
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "code": 0,
+                        "data": { "id": id, "status": "queued", "created_at": 1_700_000_000 }
+                    })
+                    .to_string(),
+                )
+            } else if request.starts_with("POST /v2/videos/tasks") {
+                // The task id arrives in the JSON body.
+                let asked = task_owner
+                    .keys()
+                    .find(|id| request.contains(id.as_str()))
+                    .cloned();
+                match asked {
+                    Some(id) if task_owner.get(&id) == Some(&caller) => (
+                        "200 OK",
+                        serde_json::json!({
+                            "code": 0,
+                            "data": {
+                                "id": id,
+                                "status": "completed",
+                                "data": [{ "url": "https://example.test/v.mp4" }],
+                                "usage": { "credit": 68.0 }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    Some(id) => (
+                        "403 Forbidden",
+                        serde_json::json!({
+                            "code": 10085,
+                            "msg": "Not authorized to access this task",
+                            "requestId": format!("req-{id}")
+                        })
+                        .to_string(),
+                    ),
+                    None => (
+                        "404 Not Found",
+                        serde_json::json!({ "code": 10000, "msg": "no such task" }).to_string(),
+                    ),
+                }
+            } else if request.contains("/v3/config") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "data": { "models": [] } }).to_string(),
+                )
+            } else {
+                (
+                    "404 Not Found",
+                    serde_json::json!({ "code": 10000 }).to_string(),
+                )
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    (format!("http://{addr}"), submits, owners)
+}
+
+/// Poll a video task through the router.
+async fn poll_video(app: axum::Router, task_id: &str) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/videos/generations/{task_id}"))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body collects");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The regression: submit on account A, switch the pool's default to B, then poll.
+///
+/// The poll must still be served — by A, the owner — instead of answering
+/// `403 code=10085` for a video that was already paid for.
+#[tokio::test]
+async fn a_video_poll_stays_on_the_submitting_account_after_a_switch() {
+    let _guard = isolate_log("video-owner-switch.log").await;
+    let (upstream, submits, _owners) = spawn_owner_binding_vendor().await;
+
+    // Account A is the default at submit time.
+    let pool = Arc::new(proxy_rs::session_pool::CredentialPool::new(vec![
+        credential("wb-a"),
+        credential("wb-b"),
+    ]));
+    let mut config = workbuddy_config();
+    config.image_endpoint = Some(upstream.clone());
+    config.credential_pool_enabled = true;
+
+    let service = ServiceController::new(false);
+    service.mark_running();
+    let build = |pool: Arc<proxy_rs::session_pool::CredentialPool>| {
+        build_app_router(
+            service.clone(),
+            Arc::new(LogBuffer::new(200)),
+            Arc::new(config.clone()),
+            reqwest::Client::new(),
+            StatsDb::in_memory().expect("in-memory sqlite"),
+            metrics::install(),
+            pool,
+            Arc::new(proxy_rs::client_accounts::ClientAuthState::disabled()),
+        )
+    };
+
+    // Submit (default = wb-a).
+    let app = build(pool.clone());
+    let (status, body) = post_to(
+        app,
+        "/v1/videos/generations",
+        r#"{"prompt":"a cat walking","seconds":4}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "submit must succeed: {:?}", body);
+    let task_id = body["id"].as_str().expect("task id").to_string();
+    assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // **Switch the pool's default to wb-b** — the event that used to lose the video.
+    pool.mark_limited("wb-a", 60_000).await;
+
+    // Poll: the task belongs to wb-a, so the poll must go to wb-a regardless.
+    let app = build(pool.clone());
+    let (status, body) = poll_video(app, &task_id).await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "polling a task owned by a cooling-down account must still work: {:?}",
+        body
+    );
+    assert_eq!(body["status"], "completed", "{:?}", body);
+    assert_eq!(
+        body["data"][0]["url"], "https://example.test/v.mp4",
+        "the finished video must be reachable: {:?}",
+        body
+    );
+}
+
+/// A task submitted before bindings existed is adopted by its first good poll.
+#[tokio::test]
+async fn an_unbound_task_is_adopted_by_the_poll_that_reads_it() {
+    let _guard = isolate_log("video-owner-adopt.log").await;
+    let (upstream, _submits, _owners) = spawn_owner_binding_vendor().await;
+
+    let mut config = workbuddy_config();
+    config.image_endpoint = Some(upstream.clone());
+    config.credential_pool_enabled = true;
+    let service = ServiceController::new(false);
+    service.mark_running();
+    let build = |pool: Arc<proxy_rs::session_pool::CredentialPool>| {
+        build_app_router(
+            service.clone(),
+            Arc::new(LogBuffer::new(200)),
+            Arc::new(config.clone()),
+            reqwest::Client::new(),
+            StatsDb::in_memory().expect("in-memory sqlite"),
+            metrics::install(),
+            pool,
+            Arc::new(proxy_rs::client_accounts::ClientAuthState::disabled()),
+        )
+    };
+
+    let pool = Arc::new(proxy_rs::session_pool::CredentialPool::new(vec![
+        credential("wb-a"),
+        credential("wb-b"),
+    ]));
+    let (_, body) = post_to(
+        build(pool.clone()),
+        "/v1/videos/generations",
+        r#"{"prompt":"a cat walking","seconds":4}"#,
+    )
+    .await;
+    let task_id = body["id"].as_str().expect("task id").to_string();
+
+    // Forget the binding, simulating a task from before the store existed.
+    proxy_rs::videos::forget_owner_for_tests(&task_id);
+
+    // The poll falls back to the default and, succeeding, learns the owner.
+    let (status, _) = poll_video(build(pool.clone()), &task_id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        proxy_rs::videos::owner_for_tests(&task_id).as_deref(),
+        Some("wb-a"),
+        "the successful poll must adopt the task for later polls"
+    );
+}

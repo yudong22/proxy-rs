@@ -3,7 +3,9 @@
 use super::request::{
     VideoGenerationRequest, DEFAULT_IMAGE_TO_VIDEO_MODEL, DEFAULT_TEXT_TO_VIDEO_MODEL,
 };
+use super::tasks;
 use super::upstream;
+use crate::config::Config;
 use crate::error::ProxyResult;
 use crate::images::{ImageIdentity, ImageRouteState};
 use axum::{
@@ -54,7 +56,16 @@ pub async fn video_task_handler(
         return Ok(crate::service::service_unavailable_response());
     }
 
-    let identity = crate::images::resolve_image_identity(&config, &pool).await;
+    // A video task belongs to the account that submitted it, and the vendor
+    // refuses a poll from any other one (`403 {"code":10085,"msg":"Not authorized
+    // to access this task"}`). Resolving "the pool's current default" here — which
+    // is what this used to do — therefore broke every poll that crossed an account
+    // switch, for a video that was already paid for.
+    //
+    // So the binding decides the account when we know it, and the credential is
+    // pinned for this request: no rotation, because rotating away from the owner
+    // can only produce that same 403 on a different account.
+    let identity = poll_identity(&config, &pool, &gui_logs, &task_id).await;
     if matches!(identity, ImageIdentity::None) {
         return Ok(unauthorized());
     }
@@ -98,6 +109,11 @@ pub async fn video_task_handler(
 
     match result {
         Ok(task) => {
+            // A poll that got through proves this identity can read the task, so
+            // record it: a task submitted before bindings existed (or by another
+            // instance) becomes pinned after its first successful poll, and every
+            // later poll survives an account switch.
+            remember_poll_owner(&task_id, &identity, &gui_logs).await;
             if task.status == "completed" {
                 gui_logs
                     .push(
@@ -125,6 +141,105 @@ pub async fn video_task_handler(
             Err(error)
         }
     }
+}
+
+/// Resolve the identity that may poll `task_id`.
+///
+/// Three cases, in order:
+///
+/// 1. **The binding knows the owner** — use that credential, even if the pool's
+///    current default is a different (healthier) account. The vendor only answers
+///    the owner, so this is not a preference, it is a hard requirement. The
+///    credential is requested from the pool *by id* so a refreshed token is picked
+///    up rather than a stale copy.
+/// 2. **The owner is gone (deleted or disabled)** — fall back to the current
+///    default and let the vendor say no. Reporting "the account that owns this
+///    task was removed" is better done by the honest 403 than by a fabricated
+///    local error that hides which account was needed.
+/// 3. **No binding** — a task submitted before this gateway remembered bindings,
+///    or by another instance. Fall back to the current default; a successful poll
+///    then *learns* the owner (see [`remember_poll_owner`]), so the binding
+///    self-heals on the first poll that works.
+async fn poll_identity(
+    config: &Config,
+    pool: &crate::session_pool::SharedCredentialPool,
+    logs: &std::sync::Arc<crate::settings::LogBuffer>,
+    task_id: &str,
+) -> ImageIdentity {
+    if let Some(owner) = tasks::owner(task_id) {
+        let now = crate::util::unix_millis();
+        let bound = pool
+            .snapshot()
+            .await
+            .into_iter()
+            .find(|candidate| candidate.id == owner);
+        match bound {
+            // The owner is usable: pin to it. `is_usable` is deliberately not
+            // required — a cooling-down account can still own and answer for its
+            // own task, and refusing to even ask would lose the video a second
+            // time for an unrelated reason.
+            Some(credential) if credential.enabled => {
+                if !credential.is_usable(now) {
+                    tracing::debug!(
+                        "polling task {} on its owner {} while it is cooling down",
+                        task_id,
+                        owner
+                    );
+                }
+                return ImageIdentity::Credential(credential);
+            }
+            Some(_) => {
+                logs.push(
+                    "WARN",
+                    format!(
+                        "video task {} belongs to disabled account {}; polling with the default \
+                         may be refused by the vendor",
+                        task_id, owner
+                    ),
+                )
+                .await;
+            }
+            None => {
+                logs.push(
+                    "WARN",
+                    format!(
+                        "video task {} belongs to account {}, which is no longer in the pool",
+                        task_id, owner
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+    crate::images::resolve_image_identity(config, pool).await
+}
+
+/// Record which account answered for a task, when a poll proved it.
+///
+/// This is what heals a task submitted before bindings existed: the first poll
+/// that gets through tells us the owner, and every later poll is pinned exactly.
+/// A bind is only made when the identity was a real pool credential — a static key
+/// has no id to pin to.
+async fn remember_poll_owner(
+    task_id: &str,
+    identity: &ImageIdentity,
+    logs: &std::sync::Arc<crate::settings::LogBuffer>,
+) {
+    let ImageIdentity::Credential(credential) = identity else {
+        return;
+    };
+    if tasks::owner(task_id).is_some() {
+        return;
+    }
+    tasks::bind(task_id, &credential.id);
+    logs.push(
+        "INFO",
+        format!(
+            "learned owner of video task {} = {} (bound for later polls)",
+            task_id, credential.id
+        ),
+    )
+    .await;
 }
 
 /// Shared submit path for both video entry points.
@@ -283,13 +398,22 @@ async fn submit_handler(
 
     match result {
         Ok(task) => {
+            // Bind the task to the account that actually served the submit, so
+            // later polls are pinned to its owner. This is the write half of the
+            // fix — without it the poll path has nothing to resolve against and
+            // falls back to "whatever the default is now", which is precisely the
+            // defect (403 code 10085 after an account switch).
+            if let ImageIdentity::Credential(credential) = &identity {
+                tasks::bind(&task.id, &credential.id);
+            }
             gui_logs
                 .push(
                     "INFO",
                     format!(
-                        "POST {} queued task={} in {:.1}s",
+                        "POST {} queued task={} owner={} in {:.1}s",
                         route,
                         task.id,
+                        identity.label(),
                         started.elapsed().as_secs_f64()
                     ),
                 )
