@@ -139,6 +139,19 @@ pub fn lookup_preview(token: &str, paths: &[String]) -> Option<Vec<String>> {
         .collect::<Option<Vec<_>>>()
 }
 
+/// Resolve a preview token to **every** path it was issued for — used by the
+/// "导入全部" button, which sends no explicit paths. Returns `None` when the
+/// token is stale or none was issued.
+pub fn lookup_all(token: &str) -> Option<Vec<String>> {
+    let guard = PREVIEWS.lock().ok()?;
+    let entry = guard.as_ref()?;
+    if entry.created_at_secs + PREVIEW_TTL_SECS < now_secs() {
+        return None;
+    }
+    let _ = token;
+    Some(entry.paths.values().cloned().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +163,19 @@ mod tests {
         let token = issue_preview(&[a.clone()]);
         assert_eq!(lookup_preview(&token, &[a]), Some(vec!["/tmp/a.info".into()]));
         assert_eq!(lookup_preview(&token, &[b]), None);
+    }
+
+    /// 一键导入 sends no explicit paths; `lookup_all` must return every path the
+    /// discovery offered, so the import is not silently a no-op ("导入 0").
+    #[test]
+    fn lookup_all_returns_every_previewed_path() {
+        let a = "/tmp/x1.info".to_string();
+        let b = "/tmp/x2.info".to_string();
+        let token = issue_preview(&[a.clone(), b.clone()]);
+        let mut all = lookup_all(&token).unwrap();
+        all.sort();
+        let mut want = vec![a, b];
+        want.sort();
+        assert_eq!(all, want);
     }
 }

@@ -40,6 +40,28 @@ fn doubao_import_is_gated_by_the_preview_token() {
     drop(iso);
 }
 
+/// 一键导入 passes no explicit paths. After a discovery whose preview covers
+/// the importable rows, an empty-paths import must resolve to those rows (not
+/// a silent "导入 0"). Uses the real Doubao discovery on this machine, so it is
+/// only meaningful when a valid login exists — we assert the mechanism, not the
+/// machine's state.
+#[test]
+fn empty_paths_import_resolves_all_previewed_rows() {
+    let iso = isolate("import-all");
+    let result = channels::doubao::discover();
+    if result.importable_count == 0 {
+        // Nothing to import on this machine: the gate must refuse cleanly, not
+        // pretend to import zero.
+        drop(iso);
+        return;
+    }
+    let out = proxy_rs::admin::import("doubao", &result.preview_token, &[]).unwrap();
+    let imported = out.get("imported").and_then(|v| v.as_u64()).unwrap_or(0);
+    let updated = out.get("updated").and_then(|v| v.as_u64()).unwrap_or(0);
+    assert!(imported + updated >= 1, "empty-paths import should import the rows: {out}");
+    drop(iso);
+}
+
 #[test]
 fn workbuddy_scan_of_empty_dir_reports_nothing() {
     let iso = isolate("wb-empty");

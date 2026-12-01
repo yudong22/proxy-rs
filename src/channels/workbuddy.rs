@@ -118,8 +118,15 @@ pub fn discover(override_dir: Option<&str>) -> DiscoveryResult {
 
     let valid_count = files.iter().filter(|f| f.valid).count();
     let importable_count = files.iter().filter(|f| f.valid && !f.already_imported).count();
-    let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-    let preview_token = super::issue_preview(&paths);
+    // The preview covers only the importable rows (valid and not yet imported),
+    // so 一键导入 imports exactly what the table shows as 可导入 — not invalid or
+    // already-present entries.
+    let importable: Vec<String> = files
+        .iter()
+        .filter(|f| f.valid && !f.already_imported)
+        .map(|f| f.path.clone())
+        .collect();
+    let preview_token = super::issue_preview(&importable);
 
     DiscoveryResult {
         channel: "workbuddy".into(),

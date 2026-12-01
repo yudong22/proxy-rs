@@ -31,8 +31,19 @@ pub fn import(channel: &str, preview_token: &str, paths: &[String]) -> Result<Va
     if preview_token.is_empty() {
         bail!("缺少 preview_token，请先重新检测");
     }
-    let resolved = channels::lookup_preview(preview_token, paths)
-        .ok_or_else(|| anyhow!("检测结果已过期或包含未检测的路径，请重新检测"))?;
+    // Empty `paths` means "import everything from this discovery" — the UI's
+    // 一键导入 sends only the token. A non-empty list is validated against the
+    // preview so an operator cannot import an arbitrary filesystem path.
+    let resolved = if paths.is_empty() {
+        channels::lookup_all(preview_token)
+            .ok_or_else(|| anyhow!("检测结果已过期，请重新检测"))?
+    } else {
+        channels::lookup_preview(preview_token, paths)
+            .ok_or_else(|| anyhow!("检测结果已过期或包含未检测的路径，请重新检测"))?
+    };
+    if resolved.is_empty() {
+        bail!("没有可导入的登录态，请先重新检测");
+    }
     let result = match id {
         ChannelId::Workbuddy => channels::workbuddy::import(&resolved),
         ChannelId::Doubao => channels::doubao::import(&resolved),
