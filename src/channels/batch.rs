@@ -193,8 +193,21 @@ pub async fn doubao_checkin(id: &str) -> anyhow::Result<Value> {
         "/alice/ug/campaign/landing/checkin",
         json!({ "scene": group, "biz_params": {} }),
     )
-    .await
-    .map_err(|e| anyhow::anyhow!(e))?;
+    .await;
+    let resp = match resp {
+        Ok(v) => v,
+        // 710010702 = the landing check-in requires the official client's
+        // activity-page SDK parameters; it cannot be submitted over plain HTTP.
+        // This is not our error — surface it as a clear manual step, not a
+        // "元数据错误", so the pool summary does not count it as a hard failure.
+        Err(e) if e.contains("710010702") => {
+            return Ok(json!({
+                "status": "manual_required",
+                "message": "需在豆包客户端活动页完成签到（服务端要求官方 SDK 参数）",
+            }));
+        }
+        Err(e) => return Err(anyhow::anyhow!(e)),
+    };
     let got = resp
         .pointer("/data/checked_in")
         .and_then(|v| v.as_bool())

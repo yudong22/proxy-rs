@@ -222,9 +222,9 @@ export async function renderIdentityPool() {
         const typePill = raw('<span class="badge-pill wb-type-pill wb-type-doubao">豆包</span>');
         const quotaChip = a.quota_remaining != null
           ? raw(`<span class="wb-points" title="剩余额度 / 总额度">🎫 ${Math.round(a.quota_remaining)}${a.quota_total != null ? '/' + Math.round(a.quota_total) : ''}</span>`)
-          : raw('<span class="wb-points hint" title="点「刷新额度」获取">🎫 未刷新</span>');
+          : raw('<span class="wb-points hint" title="点「刷新积分」获取">🎫 未刷新</span>');
         const checkedToday = a.last_checkin_date && a.last_checkin_date === todayStr();
-        const checkinNote = checkedToday ? raw('<span class="wb-checkin-note">今日已签到</span>') : '';
+        const checkinNote = checkedToday ? raw('<span class="wb-checkin-note">今日已打卡</span>') : '';
         return html`<div class="wb-credential-row" data-doubao-row="${a.id}">
           <span class="wb-drag-handle" aria-hidden="true">·</span>
           <div class="wb-credential-main">
@@ -237,8 +237,8 @@ export async function renderIdentityPool() {
             <span class="wb-credential-id mono">${a.uid || a.id}</span>
           </div>
           <div class="wb-credential-actions">
-            <button type="button" class="btn btn-small" data-doubao-quota="${a.id}" title="刷新额度并验证登录态">刷新额度</button>
-            <button type="button" class="btn btn-small" data-doubao-checkin="${a.id}" title="每日签到「从容开工」领取额度">签到</button>
+            <button type="button" class="btn btn-small" data-doubao-quota="${a.id}" title="刷新此账号的剩余额度（豆包）">刷新积分</button>
+            <button type="button" class="btn btn-small" data-doubao-checkin="${a.id}" title="为此账号每日打卡领额度（从容开工）">打卡</button>
             <button type="button" class="btn btn-small" data-doubao-test="${a.id}">测试</button>
             <button type="button" class="btn btn-small" data-doubao-toggle="${a.id}" data-enabled="${enabled ? '1' : '0'}">
               ${enabled ? '禁用' : '启用'}
@@ -431,9 +431,9 @@ export async function renderIdentityPool() {
           await renderIdentityPool();
           showWbStatus('已刷新豆包额度');
         } catch (e) {
-          showWbStatus('刷新额度失败: ' + e, true);
+          showWbStatus('刷新积分失败: ' + e, true);
           btn.disabled = false;
-          btn.textContent = '刷新额度';
+          btn.textContent = '刷新积分';
         }
       });
     }
@@ -444,14 +444,15 @@ export async function renderIdentityPool() {
         btn.textContent = '...';
         try {
           const out = await invoke('channels_account_checkin', { id });
-          const ok = out?.status === 'success' || out?.status === 'already';
-          toast(out?.message || out?.status, ok ? 'ok' : 'error');
+          const st = out?.status;
+          const ok = st === 'success' || st === 'already' || st === 'manual_required';
+          toast(out?.message || st, ok ? 'ok' : 'error');
           await renderIdentityPool();
         } catch (e) {
-          toast('签到失败: ' + e, 'error');
+          toast('打卡失败: ' + e, 'error');
         } finally {
           btn.disabled = false;
-          btn.textContent = '签到';
+          btn.textContent = '打卡';
         }
       });
     }
