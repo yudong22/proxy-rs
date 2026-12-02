@@ -11,11 +11,22 @@
 //! `doubaowork2api` reference): identity is `sessionid` cookies + `device_id`
 //! (= `user_unique_id`) + `web_id` as query params; there is **no** anti-bot
 //! signature to compute. Only visible answer text is extracted; reasoning
-//! blocks (block_type 10040) are dropped, tools/images are not handled.
+//! blocks (block_type 10040) are ignored.
+//!
+//! ## Tool calling
+//!
+//! The upstream has no native OpenAI `tools` field, so tools are bridged over
+//! plain text (the `doubaowork2api` `tool_bridge` protocol): the tool
+//! declarations become a system instruction, history `tool_calls`/`tool`
+//! messages render as JSON, and the model is asked to answer a call with a
+//! single `{"type":"tool_calls","tool_calls":[...]}` envelope, which
+//! [`parse_tool_response`] turns back into OpenAI `tool_calls`. A tool-enabled
+//! turn always starts a fresh Doubao conversation, because the upstream would
+//! otherwise replay its own prior answers (tool envelopes) as context.
 
 use crate::channels::DoubaoCredential;
 use crate::models::openai;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// Upstream host. Overridable for testing via `PROXY_DOUBAO_UPSTREAM`.
@@ -27,12 +38,102 @@ fn upstream_base() -> String {
     crate::env::non_empty("PROXY_DOUBAO_UPSTREAM").unwrap_or_else(|| DEFAULT_UPSTREAM.to_string())
 }
 
+/// Compact JSON (no escaped unicode) for the text-only tool protocol.
+fn compact_json(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+/// Render the tool declarations as a strict text protocol the upstream model
+/// can follow. Mirrors `doubaowork2api`'s `tool_bridge.render_tool_instructions`:
+/// the model must answer a call with exactly one JSON envelope and no prose.
+fn render_tool_instructions(req: &openai::OpenAIRequest) -> String {
+    let Some(tools) = req.tools.as_ref().filter(|t| !t.is_empty()) else {
+        return String::new();
+    };
+    let choice = match req.tool_choice.as_ref() {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(o)) if o.get("type").and_then(|v| v.as_str()) == Some("function") => {
+            format!("function:{}", o.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or(""))
+        }
+        _ => "auto".to_string(),
+    };
+    let choice = choice.as_str();
+    if choice == "none" {
+        return String::new();
+    }
+    let mode = match choice {
+        "required" => "Tool choice is required: you must return at least one tool call.".to_string(),
+        _ if choice.starts_with("function:") => format!(
+            "Tool choice is fixed: you must call only {} exactly once.",
+            &choice["function:".len()..]
+        ),
+        _ => "Tool choice is auto: call one or more tools only when they are needed; otherwise answer normally.".to_string(),
+    };
+    let declarations: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            let mut f = json!({
+                "name": t.function.name,
+                "description": t.function.description,
+                "parameters": t.function.parameters,
+            });
+            if t.function.description.is_none() {
+                f.as_object_mut().unwrap().remove("description");
+            }
+            json!({ "type": "function", "function": f })
+        })
+        .collect();
+    format!(
+        "TOOL CALLING PROTOCOL\nThe tools below are the only tools you may call. Tool execution is performed by the caller; never claim that a tool has already run.\n{mode}\nParallel tool calls are allowed, with at most 16 calls in one response.\nTo call tools, return exactly one JSON object and no Markdown fence, commentary, or text outside it. Use this exact shape:\n{{\"type\":\"tool_calls\",\"tool_calls\":[{{\"name\":\"<declared function name>\",\"arguments\":\"<JSON object string>\"}}],\"content\":null}}\nEach arguments value must be a JSON-encoded object string, not a JSON object. If there is no call, return ordinary text and do not emit the envelope. Never invent a tool name or call a tool not listed below.\nThis rule is absolute: never invent a tool name.\nDeclared functions:\n{}",
+        compact_json(&Value::Array(declarations)),
+    )
+}
+
+/// Render assistant/tool history messages as JSON so the model knows which
+/// calls it made and what the caller answered.
+fn render_tool_message(m: &openai::Message) -> Option<String> {
+    match m.role.as_str() {
+        "tool" => {
+            let id = m.tool_call_id.clone().unwrap_or_default();
+            Some(compact_json(&json!({
+                "type": "tool_result",
+                "tool_call_id": id,
+                "name": m.name,
+                "content": message_text(m),
+            })))
+        }
+        "assistant" if m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) => {
+            let calls: Vec<Value> = m
+                .tool_calls
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.function.name,
+                            "arguments": c.function.arguments,
+                        },
+                    })
+                })
+                .collect();
+            Some(compact_json(&json!({ "type": "tool_calls", "tool_calls": calls })))
+        }
+        _ => None,
+    }
+}
+
 /// Flatten OpenAI messages into a single labelled prompt the model expects.
-fn render_prompt(messages: &[openai::Message]) -> String {
+fn render_prompt(messages: &[openai::Message], tools_preamble: &str) -> String {
     let mut out = String::new();
     let mut system = Vec::new();
+    if !tools_preamble.is_empty() {
+        system.push(tools_preamble.to_string());
+    }
     for m in messages {
-        let text = message_text(m);
+        let text = render_tool_message(m).unwrap_or_else(|| message_text(m));
         match m.role.as_str() {
             "system" | "developer" => system.push(text),
             "assistant" => out.push_str(&format!("Assistant: {text}\n")),
@@ -646,8 +747,17 @@ pub async fn chat(
     req: &openai::OpenAIRequest,
     session_key: Option<&str>,
 ) -> Result<openai::OpenAIResponse, String> {
-    let prompt = render_prompt(&req.messages);
-    let conv = session_key.and_then(|k| lookup_conv(k, &cred.id));
+    let tools_enabled = req.tools.as_ref().is_some_and(|t| !t.is_empty())
+        && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+    let preamble = render_tool_instructions(req);
+    let prompt = render_prompt(&req.messages, &preamble);
+    // A tool turn must start fresh: the upstream would otherwise replay its own
+    // earlier tool envelopes as assistant context and get confused.
+    let conv = if tools_enabled {
+        None
+    } else {
+        session_key.and_then(|k| lookup_conv(k, &cred.id))
+    };
     let body = build_body(&prompt, &req.model, &cred.uid, conv.as_ref());
     let (cookie, csrf) = cookie_header(cred);
     let url = format!(
@@ -689,11 +799,24 @@ pub async fn chat(
         eprintln!("[doubao raw sse]\n{}", truncate(&text, 100000));
     }
     let parsed = parse_sse(&text)?;
-    // Remember the conversation so the caller's next turn continues it.
+    // Remember the conversation so the caller's next turn continues it. Tool
+    // turns are self-contained; their envelopes must not poison later context.
     if let Some(key) = session_key {
-        save_conv(key, &cred.id, &parsed);
+        if !tools_enabled {
+            save_conv(key, &cred.id, &parsed);
+        }
     }
-    Ok(build_response(&req.model, parsed.text))
+    let mut resp = build_response(&req.model, parsed.text.clone());
+    if tools_enabled {
+        if let Some(result) = parse_tool_response(&parsed.text, req.tools.as_ref().unwrap()) {
+            let (content, calls) = result.map_err(|e| format!("豆包工具调用错误: {e}"))?;
+            let choice = &mut resp.choices[0];
+            choice.message.content = (!content.is_empty()).then_some(content);
+            choice.message.tool_calls = Some(calls);
+            choice.finish_reason = Some("tool_calls".to_string());
+        }
+    }
+    Ok(resp)
 }
 
 /// Everything a reply yields besides the answer text: the upstream conversation
@@ -870,6 +993,91 @@ fn collect_images(v: &serde_json::Value, out: &mut Vec<String>) {
     walk(v, out);
 }
 
+/// Turn a tool-enabled upstream answer into OpenAI `tool_calls`.
+///
+/// Accepts the strict envelope (`{"type":"tool_calls","tool_calls":[...]}`),
+/// optionally wrapped in a single JSON fence or encoded as a JSON string a
+/// couple of layers deep (models love to double-encode). Returns `None` when
+/// the answer is ordinary text, and `Some(Err(..))` when an envelope was
+/// present but malformed — a malformed call must not masquerade as an answer.
+fn parse_tool_response(raw: &str, tools: &[openai::Tool]) -> Option<Result<(String, Vec<openai::ToolCall>), String>> {
+    let mut candidate = raw.trim();
+    // Strip one optional ```json fence.
+    if let Some(rest) = candidate.strip_prefix("```") {
+        if let Some(end) = rest.rfind("```") {
+            let inner = &rest[3..end];
+            candidate = inner.strip_prefix("json").unwrap_or(inner).trim();
+        }
+    }
+    if !candidate.starts_with('{') && !candidate.starts_with('"') {
+        return None;
+    }
+    let mut value: Value = match serde_json::from_str(candidate) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    // Unwrap string layers (max 4, then give up).
+    for _ in 0..4 {
+        if let Value::String(s) = &value {
+            match serde_json::from_str::<Value>(s) {
+                Ok(v) => value = v,
+                Err(_) => return None,
+            }
+        } else {
+            break;
+        }
+    }
+    let Value::Object(obj) = &value else {
+        return None;
+    };
+    if obj.get("type").and_then(|v| v.as_str()) != Some("tool_calls") {
+        return None;
+    }
+    let calls = match obj.get("tool_calls").and_then(|v| v.as_array()) {
+        Some(c) => c,
+        None => {
+            return Some(Err("工具调用响应缺少 tool_calls 列表".into()));
+        }
+    };
+    let declared: std::collections::HashSet<&str> = tools.iter().map(|t| t.function.name.as_str()).collect();
+    let mut out = Vec::new();
+    for call in calls {
+        let name = match call.get("name").and_then(|v| v.as_str()) {
+            Some(n) => n.to_string(),
+            None => return Some(Err("工具调用缺少 name".into())),
+        };
+        if !declared.contains(name.as_str()) {
+            return Some(Err(format!("模型调用了未声明的工具: {name}")));
+        }
+        let mut args = match call.get("arguments") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Object(_)) => compact_json(call.get("arguments").unwrap()),
+            Some(Value::Null) | None => "{}".to_string(),
+            _ => return Some(Err(format!("工具 {name} 的 arguments 格式错误"))),
+        };
+        if args.trim().is_empty() {
+            args = "{}".to_string();
+        }
+        if serde_json::from_str::<Value>(&args).ok().and_then(|v| v.as_object().cloned()).is_none() {
+            return Some(Err(format!("工具 {name} 的 arguments 不是 JSON 对象")));
+        }
+        out.push(openai::ToolCall {
+            id: format!("call_{}", short_rand()),
+            call_type: "function".to_string(),
+            function: openai::FunctionCall { name, arguments: args },
+        });
+    }
+    if out.is_empty() {
+        return Some(Err("工具调用响应没有有效调用".into()));
+    }
+    let content = obj
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(Ok((content, out)))
+}
+
 fn build_response(model: &str, answer: String) -> openai::OpenAIResponse {
     openai::OpenAIResponse {
         id: Some(format!("chatcmpl-{}", short_rand())),
@@ -974,9 +1182,75 @@ mod tests {
                 reasoning_content: None, tool_calls: None, tool_call_id: None, name: None,
             },
         ];
-        let p = render_prompt(&msgs);
+        let p = render_prompt(&msgs, "");
         assert!(p.starts_with("System instructions:\nbe brief"));
         assert!(p.contains("User: hi"));
+    }
+
+    fn tool_req() -> openai::OpenAIRequest {
+        openai::OpenAIRequest {
+            model: "doubao-x".into(),
+            messages: vec![],
+            max_tokens: None, max_completion_tokens: None, temperature: None, top_p: None,
+            stop: None, stream: None, stream_options: None,
+            tools: Some(vec![openai::Tool {
+                tool_type: "function".into(),
+                function: openai::Function {
+                    name: "get_weather".into(),
+                    description: Some("Get the weather".into()),
+                    parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+                },
+            }]),
+            tool_choice: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn tool_instructions_include_declarations_and_envelope_shape() {
+        let p = render_tool_instructions(&tool_req());
+        assert!(p.contains("TOOL CALLING PROTOCOL"));
+        assert!(p.contains("get_weather"));
+        assert!(p.contains("\"type\":\"tool_calls\""));
+    }
+
+    #[test]
+    fn parses_tool_call_envelope() {
+        let tools = tool_req().tools.unwrap();
+        let raw = r#"{"type":"tool_calls","tool_calls":[{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}],"content":null}"#;
+        let (content, calls) = parse_tool_response(raw, &tools).unwrap().unwrap();
+        assert!(content.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_type, "function");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.arguments, r#"{"city":"北京"}"#);
+    }
+
+    #[test]
+    fn rejects_undeclared_tool_and_plain_text_is_not_a_call() {
+        let tools = tool_req().tools.unwrap();
+        assert!(parse_tool_response("Just an answer", &tools).is_none());
+        let raw = r#"{"type":"tool_calls","tool_calls":[{"name":"evil","arguments":"{}"}]}"#;
+        assert!(parse_tool_response(raw, &tools).unwrap().is_err());
+    }
+
+    #[test]
+    fn renders_tool_history_as_json() {
+        let m = openai::Message {
+            role: "assistant".into(),
+            content: None,
+            reasoning_content: None,
+            tool_calls: Some(vec![openai::ToolCall {
+                id: "call_1".into(),
+                call_type: "function".into(),
+                function: openai::FunctionCall { name: "get_weather".into(), arguments: "{}".into() },
+            }]),
+            tool_call_id: None,
+            name: None,
+        };
+        let rendered = render_tool_message(&m).unwrap();
+        assert!(rendered.contains("\"type\":\"tool_calls\""));
+        assert!(rendered.contains("get_weather"));
     }
 
     #[test]
