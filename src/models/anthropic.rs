@@ -86,6 +86,12 @@ pub enum ContentBlock {
     },
     #[serde(rename = "thinking")]
     Thinking { thinking: String },
+    /// Unknown block types (e.g. Claude Code's `tool_reference`, server-tool
+    /// blocks, future types). Flattened with `#[serde(flatten)]` so the whole
+    /// request never 422s just because a client sends a newer block shape.
+    /// Translation layers ignore these; the raw value is still preserved.
+    #[serde(untagged)]
+    Unknown(serde_json::Map<String, Value>),
 }
 
 /// Content inside a tool_result block: either a plain string or nested content blocks
@@ -288,4 +294,38 @@ pub struct ErrorData {
     #[serde(rename = "type")]
     pub error_type: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tool_reference_tests {
+    use super::*;
+
+    #[test]
+    fn tool_reference_blocks_deserialize_and_roundtrip() {
+        let payload = r#"{
+            "model": "x",
+            "max_tokens": 16,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {"type": "text", "text": "result"},
+                        {"type": "tool_reference", "tool_name": "Monitor"}
+                    ]
+                }]
+            }]
+        }"#;
+        let req: AnthropicRequest = serde_json::from_str(payload).unwrap();
+        let content = &req.messages[0].content;
+        let MessageContent::Blocks(blocks) = content else { panic!("blocks") };
+        let ContentBlock::ToolResult { content, .. } = &blocks[0] else { panic!("tool_result") };
+        let ToolResultContent::Blocks(inner) = content else { panic!("inner blocks") };
+        assert!(matches!(inner[0], ContentBlock::Text { .. }));
+        assert!(matches!(&inner[1], ContentBlock::Unknown(m) if m["tool_name"] == "Monitor"));
+        // Round-trip preserves the unknown block for any upstream that needs it.
+        let back = serde_json::to_value(req).unwrap();
+        assert_eq!(back["messages"][0]["content"][0]["content"][1]["type"], "tool_reference");
+    }
 }

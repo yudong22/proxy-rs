@@ -73,6 +73,9 @@ pub fn translate_message(msg: anthropic::Message) -> ProxyResult<Vec<openai::Mes
                             reasoning_parts.push(thinking);
                         }
                     }
+                    // Unknown/newer block types (e.g. `tool_reference`) carry
+                    // no text for the upstream; ignore them rather than 422.
+                    anthropic::ContentBlock::Unknown(_) => {}
                 }
             }
 
