@@ -316,6 +316,12 @@ fn main() {
         .build()
         .unwrap_or_default();
 
+    // Antigravity pool: process-global so the forward branch reaches it without
+    // changing handler signatures. Re-read on every proxy (re)start.
+    proxy_rs::antigravity::install_pool(Arc::new(proxy_rs::session_pool::CredentialPool::new(
+        proxy_rs::antigravity::ordered(),
+    )));
+
     let ctx = Arc::new(AppContext {
         settings: Arc::new(RwLock::new(settings)),
         logs: Arc::new(LogBuffer::new(1000)),

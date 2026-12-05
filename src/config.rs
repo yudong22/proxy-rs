@@ -141,6 +141,8 @@ impl Config {
         let preset = settings.models_preset();
         let models_flavor = if preset.id == "doubao-work" {
             ModelsFlavor::Doubao
+        } else if preset.id == "antigravity" {
+            ModelsFlavor::Antigravity
         } else if preset.models_config_url.is_some() {
             ModelsFlavor::WorkBuddyConfig
         } else {

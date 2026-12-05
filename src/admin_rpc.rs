@@ -236,6 +236,51 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
         // ── Identity pool ───────────────────────────────────────────────
         "wb_credentials_list" => admin::credentials_list(&state.pool).await,
         "api_keys_list" => admin::api_keys_list(),
+
+        // ── Antigravity accounts ────────────────────────────────────────
+        "ag_accounts_list" => Ok(admin::antigravity_accounts_json()),
+        "ag_account_add" => {
+            // `input` is `{kind:"refresh_token"|"auth_code", ...}`.
+            let input = args
+                .get("input")
+                .cloned()
+                .ok_or_else(|| anyhow!("缺少 input"))?;
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let out = admin::add_antigravity_account(&state.client, &input, &label).await?;
+            if let Some(pool) = crate::antigravity::pool() {
+                pool.reload_from_store().await;
+            }
+            Ok(out)
+        }
+        "ag_account_toggle" => {
+            let id = req_str(&args, "id")?;
+            let enabled = req_bool(&args, "enabled")?;
+            let out = admin::set_antigravity_enabled(&id, enabled)?;
+            if let Some(pool) = crate::antigravity::pool() {
+                pool.reload_from_store().await;
+            }
+            Ok(out)
+        }
+        "ag_account_delete" => {
+            let id = req_str(&args, "id")?;
+            let out = admin::delete_antigravity_account(&id)?;
+            if let Some(pool) = crate::antigravity::pool() {
+                pool.reload_from_store().await;
+            }
+            Ok(out)
+        }
+        "ag_account_refresh" => {
+            let id = req_str(&args, "id")?;
+            let out = admin::refresh_antigravity_account(&state.client, &id).await?;
+            if let Some(pool) = crate::antigravity::pool() {
+                pool.reload_from_store().await;
+            }
+            Ok(out)
+        }
         "wb_preferences" => Ok(admin::preferences_json()),
         "wb_credentials_toggle" => {
             let id = req_str(&args, "id")?;

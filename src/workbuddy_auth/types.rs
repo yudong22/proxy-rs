@@ -237,7 +237,7 @@ pub fn credential_id_for(account: &WorkBuddyAccount, access_token: &str) -> Stri
 }
 
 /// `prefix-<6 hex>` over arbitrary bytes, the one place the id shape is defined.
-fn short_id(prefix: &str, material: &[u8]) -> String {
+pub(crate) fn short_id(prefix: &str, material: &[u8]) -> String {
     use std::fmt::Write;
     let digest = md5_hex(material);
     let mut out = String::with_capacity(prefix.len() + 7);

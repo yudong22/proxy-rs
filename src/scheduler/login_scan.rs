@@ -32,7 +32,11 @@ pub async fn run_login_state_scanner(
         }
 
         let report = workbuddy_auth::refresh_due_credentials(&client).await;
-        if report.total == 0 {
+        // Antigravity accounts use a short-lived OAuth token (~1h), so the same
+        // pass renews any that are due. Results fold into this loop's summary
+        // rather than a separate loop id.
+        let ag_report = crate::antigravity::refresh_due(&client).await;
+        if report.total == 0 && ag_report.total == 0 {
             // Still a completed pass: publishing it is what proves the scanner
             // is alive rather than stuck, which is the entire value of a
             // status surface for a loop whose normal output is silence.
@@ -46,13 +50,18 @@ pub async fn run_login_state_scanner(
         }
 
         let summary = format!(
-            "登录态巡检完成: 到期 {} 个，续期成功 {} 个，失败 {} 个，需重新登录 {} 个",
-            report.total, report.refreshed, report.failed, report.needs_relogin
+            "登录态巡检完成: 到期 {} 个，续期成功 {} 个，失败 {} 个，需重新登录 {} 个；Antigravity 到期 {} 续期 {} 失败 {}",
+            report.total, report.refreshed, report.failed, report.needs_relogin,
+            ag_report.total, ag_report.refreshed, ag_report.failed
         );
         logs.push("INFO", summary.clone()).await;
         publish(
             LOOP_LOGIN_SCAN,
-            if report.failed > 0 || report.needs_relogin > 0 {
+            if report.failed > 0
+                || report.needs_relogin > 0
+                || ag_report.failed > 0
+                || ag_report.needs_relogin > 0
+            {
                 RunOutcome::Failed
             } else {
                 RunOutcome::Ok
@@ -66,6 +75,16 @@ pub async fn run_login_state_scanner(
                 "WARN",
                 format!(
                     "账号 {} ({}) 无法自动续期，需要重新登录: {}",
+                    d.label, d.id, d.error
+                ),
+            )
+            .await;
+        }
+        for d in ag_report.details.iter().filter(|d| d.needs_relogin) {
+            logs.push(
+                "WARN",
+                format!(
+                    "Antigravity 账号 {} ({}) 无法自动续期，需要重新登录: {}",
                     d.label, d.id, d.error
                 ),
             )

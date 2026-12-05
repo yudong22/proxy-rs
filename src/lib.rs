@@ -6,6 +6,7 @@ pub mod admin_auth;
 pub mod admin_routes;
 pub mod admin_rpc;
 pub mod admin_state;
+pub mod antigravity;
 pub mod api;
 pub mod api_token;
 pub mod channels;

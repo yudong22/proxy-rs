@@ -248,6 +248,19 @@
 | `POST` | `/admin/api/credentials/:id/growth` | 单账号成长 |
 | `GET` | `/admin/api/growth/preview` | 成长任务预览 |
 
+### Antigravity 账号（Google Cloud Code）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/admin/api/antigravity/accounts` | 账号列表（token 打码） |
+| `POST` | `/admin/api/antigravity/accounts` | `{input:{kind:"refresh_token",refresh_token}|{kind:"auth_code",code,verifier,redirect_uri}, label}` 添加账号 |
+| `PATCH` | `/admin/api/antigravity/accounts/:id` | `{enabled}` 启停 |
+| `DELETE` | `/admin/api/antigravity/accounts/:id` | 删除 |
+| `POST` | `/admin/api/antigravity/accounts/:id/refresh` | 强制刷新令牌 |
+
+对应的控制台 RPC 命令为 `ag_accounts_list` / `ag_account_add` / `ag_account_toggle` /
+`ag_account_delete` / `ag_account_refresh`。
+
 ### 入站访问账户
 
 | 方法 | 路径 | 说明 |

@@ -177,6 +177,11 @@ async fn main() -> Result<()> {
     let credential_pool = Arc::new(proxy_rs::session_pool::CredentialPool::new(
         proxy_rs::workbuddy_auth::ordered_credentials(),
     ));
+    // Antigravity pool: installed process-globally so the forward branch can
+    // reach it without threading it through every handler signature.
+    let _antigravity_pool = proxy_rs::antigravity::install_pool(Arc::new(
+        proxy_rs::session_pool::CredentialPool::new(proxy_rs::antigravity::ordered()),
+    ));
     let client_auth = Arc::new(proxy_rs::client_accounts::ClientAuthState::new(
         client_auth_enabled,
     ));

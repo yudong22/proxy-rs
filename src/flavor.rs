@@ -18,4 +18,9 @@ pub enum ModelsFlavor {
     /// (`www.doubao.com/chat/completion`), not OpenAI. Requests are bridged by
     /// `crate::channels::doubao_chat`.
     Doubao,
+    /// Antigravity (Google Cloud Code): a Gemini-shaped `v1internal` gateway,
+    /// not OpenAI. Requests are translated by `crate::translate::antigravity`
+    /// and sent by `crate::channels::antigravity`; credentials are OAuth
+    /// accounts with token refresh (`crate::antigravity`).
+    Antigravity,
 }

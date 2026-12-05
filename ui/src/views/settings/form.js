@@ -264,10 +264,27 @@ export function renderSettings() {
     <p class="hint">导入的豆包账号已合并到上方「身份池」统一显示与管理（带「豆包」标签）。</p>
   `);
 
+  const antigravity = section('antigravity', 'Antigravity 账号 (Google Cloud Code)', html`
+    <p class="hint">
+      用 <code>antigravity/&lt;模型&gt;</code> 作为模型名即可把请求路由到 Antigravity。
+      粘贴 Google OAuth 的 <b>refresh_token</b>（推荐，长期有效）添加账号；后端会自动换取 access_token 并发现项目。
+      <b>仅建议研究用小号</b>：第三方代理违反 Google 条款，可能封号。
+    </p>
+    <div class="channel-toolbar">
+      <input type="text" id="ag-input" class="log-input" placeholder="粘贴 refresh_token，或 auth_code:&lt;code&gt;#verifier:&lt;verifier&gt;" style="min-width:320px">
+      <input type="text" id="ag-label" class="log-input" placeholder="备注（可选）">
+      <button type="button" class="btn btn-small btn-primary" id="btn-ag-add">添加账号</button>
+      <button type="button" class="btn btn-small" id="btn-ag-refresh-list">刷新列表</button>
+    </div>
+    <div class="test-result" id="ag-status"></div>
+    <div id="antigravity-accounts" class="wb-credential-list"></div>
+  `);
+
   root.innerHTML = html`
     <form id="settings-form" class="settings-form">
       ${raw(identityPool)}
       ${raw(channels)}
+      ${raw(antigravity)}
       ${raw(clientAccounts)}
       ${raw(claude)}
       ${raw(codex)}

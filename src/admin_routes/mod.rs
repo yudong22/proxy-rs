@@ -60,6 +60,7 @@ use crate::stats::RequestLogFilter;
 // each other. Re-exported here because every existing `AdminState` reference
 // names this path.
 
+mod antigravity;
 mod automation;
 mod client_accounts;
 mod error;
@@ -69,6 +70,7 @@ mod observe;
 mod pool;
 mod settings;
 
+pub(crate) use antigravity::*;
 pub(crate) use automation::*;
 pub(crate) use client_accounts::*;
 pub(crate) use error::*;
@@ -165,6 +167,18 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router<()> {
         .route("/admin/api/credentials/:id/growth", post(credential_growth))
         .route("/admin/api/keys", post(key_add))
         .route("/admin/api/keys/:id", delete(key_delete).patch(key_patch))
+        .route(
+            "/admin/api/antigravity/accounts",
+            get(antigravity_accounts).post(antigravity_account_add),
+        )
+        .route(
+            "/admin/api/antigravity/accounts/:id",
+            delete(antigravity_account_delete).patch(antigravity_account_patch),
+        )
+        .route(
+            "/admin/api/antigravity/accounts/:id/refresh",
+            post(antigravity_account_refresh),
+        )
         .route("/admin/api/preferences", get(preferences))
         .route("/admin/api/preferences/checkin", post(preferences_checkin))
         .route("/admin/api/checkin", post(checkin_all))

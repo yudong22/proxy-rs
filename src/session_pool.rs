@@ -32,6 +32,69 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// What [`CredentialPool`] requires of a credential.
+///
+/// Deliberately small. The pool owns *policy* — default-first order, sticky
+/// relocation, cooldown bookkeeping, reload — and never needs a provider's
+/// token shape, headers, refresh endpoint or extra metadata. `id` is the only
+/// identity it uses: it indexes `entries`, keys the `switched` map, and matches
+/// `mark_*`/`update_credential`. It must be stable across token refreshes.
+///
+/// Cooldown is mutated *on the credential*, not in a pool side table, because
+/// each provider already serialises `cooldown_until_ms` into its own store and
+/// the GUI reads it off the credential — a side table would desync from both.
+pub trait PoolCredential: Clone + Send + Sync + 'static {
+    /// Stable per-credential id (log column, sticky key, GUI lookup).
+    fn id(&self) -> &str;
+    /// User-facing label (GUI rows / log lines).
+    fn label(&self) -> &str;
+    /// Manually enabled by the user. The "configured default" is the first
+    /// enabled entry in pool order.
+    fn is_enabled(&self) -> bool;
+    /// Healthy enough to serve right now: enabled, not cooling, token not
+    /// (about to be) expired. Cheap: no I/O, no refresh.
+    fn is_usable(&self, now_ms: i64) -> bool;
+    /// Token should be renewed proactively before spending a request.
+    fn needs_refresh(&self, now_ms: i64) -> bool;
+    /// Remaining-quota figure, used only as a tie-break within one pool
+    /// position. `None` = unknown.
+    fn points(&self) -> Option<f64>;
+    /// Park the credential (set cooldown + last-error message) in place.
+    fn set_cooldown(&mut self, until_ms: i64, message: &str);
+    /// Clear cooldown + last-error (manual re-enable / successful refresh).
+    fn clear_cooldown(&mut self);
+}
+
+impl PoolCredential for WorkBuddyCredential {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+    fn is_usable(&self, now_ms: i64) -> bool {
+        WorkBuddyCredential::is_usable(self, now_ms)
+    }
+    fn needs_refresh(&self, now_ms: i64) -> bool {
+        WorkBuddyCredential::needs_refresh(self, now_ms)
+    }
+    fn points(&self) -> Option<f64> {
+        self.points
+    }
+    fn set_cooldown(&mut self, until_ms: i64, message: &str) {
+        self.cooldown_until_ms = Some(until_ms);
+        self.last_error = message.to_string();
+    }
+    fn clear_cooldown(&mut self) {
+        self.cooldown_until_ms = None;
+        self.last_error.clear();
+    }
+}
+
+
 /// Default bound on the switched-session map. Generous: each entry is two short
 /// strings, and 1000 concurrent relocated conversations is well past any single
 /// user's reality.
@@ -84,21 +147,21 @@ struct StickySession {
 pub const STICKY_AWAY_MS: i64 = 10 * 60 * 1000;
 
 /// The pool state. Constructed once per proxy start from the credential store.
-pub struct CredentialPool {
+pub struct CredentialPool<C = WorkBuddyCredential> {
     /// All credentials in the pool, in store order. The first enabled one that
     /// is not cooling down acts as the default (the GUI "selected" credential
     /// is simply ordered first by the caller).
-    entries: RwLock<Vec<WorkBuddyCredential>>,
+    entries: RwLock<Vec<C>>,
     /// Sessions relocated by a 4xx exception, keyed by namespaced session id.
     switched: RwLock<HashMap<String, StickySession>>,
     capacity: usize,
     sticky_ttl_ms: i64,
 }
 
-impl CredentialPool {
+impl<C: PoolCredential> CredentialPool<C> {
     /// Build a pool from the credential store, preserving the given order. The
     /// caller (GUI selection) puts the intended default first.
-    pub fn new(credentials: Vec<WorkBuddyCredential>) -> Self {
+    pub fn new(credentials: Vec<C>) -> Self {
         Self::with_limits(
             credentials,
             DEFAULT_SWITCHED_CAPACITY,
@@ -108,7 +171,7 @@ impl CredentialPool {
 
     /// Test-constructor with explicit limits.
     pub fn with_limits(
-        credentials: Vec<WorkBuddyCredential>,
+        credentials: Vec<C>,
         capacity: usize,
         sticky_ttl_ms: i64,
     ) -> Self {
@@ -142,9 +205,9 @@ impl CredentialPool {
     /// reordered, exactly as intended: it must never outrank an explicit choice.
     fn pick_replacement<'a, I>(candidates: I) -> Option<usize>
     where
-        I: IntoIterator<Item = (usize, &'a WorkBuddyCredential)>,
+        I: IntoIterator<Item = (usize, &'a C)>,
     {
-        let mut best: Option<(usize, &WorkBuddyCredential)> = None;
+        let mut best: Option<(usize, &C)> = None;
         for (index, cred) in candidates {
             best = match best {
                 None => Some((index, cred)),
@@ -170,14 +233,14 @@ impl CredentialPool {
     /// when nothing is known).
     fn replacement_outranks(
         a_index: usize,
-        a: &WorkBuddyCredential,
+        a: &C,
         b_index: usize,
-        b: &WorkBuddyCredential,
+        b: &C,
     ) -> bool {
         if a_index != b_index {
             return a_index < b_index;
         }
-        match (a.points, b.points) {
+        match (a.points(), b.points()) {
             (Some(pa), Some(pb)) => pa > pb,
             _ => false,
         }
@@ -208,13 +271,13 @@ impl CredentialPool {
     /// The "most remaining quota / rotation" preference applies only when a
     /// failover actually picks a replacement (in [`Self::switch`]), never on the
     /// plain default path.
-    pub async fn pick(&self, session_id: &str) -> Option<WorkBuddyCredential> {
+    pub async fn pick(&self, session_id: &str) -> Option<C> {
         let now = crate::util::unix_millis();
         let entries = self.entries.read().await;
 
         let mut revisit = false;
         if let Some(binding) = self.switched.read().await.get(session_id) {
-            match entries.iter().find(|c| c.id == binding.credential_id) {
+            match entries.iter().find(|c| c.id() == binding.credential_id) {
                 // Healthy and within TTL: the cache is warm there, stay.
                 Some(c) if now < binding.expires_at_ms && c.is_usable(now) => {
                     return Some(c.clone())
@@ -263,7 +326,7 @@ impl CredentialPool {
             .await
             .iter()
             .find(|c| c.is_usable(now))
-            .map(|c| c.id.clone());
+            .map(|c| c.id().to_string());
         if default.as_deref() == Some(from.as_str()) {
             return;
         }
@@ -278,14 +341,14 @@ impl CredentialPool {
     /// open. It used to be the other way round — most points first, store order
     /// second — which meant a hand-ordered "try this one first" was silently
     /// overruled the moment another account happened to hold a bigger balance.
-    pub async fn switch(&self, session_id: &str, from: &str) -> Option<WorkBuddyCredential> {
+    pub async fn switch(&self, session_id: &str, from: &str) -> Option<C> {
         let now = crate::util::unix_millis();
         let entries = self.entries.read().await;
         let chosen_index = Self::pick_replacement(
             entries
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.id != from && c.is_usable(now)),
+                .filter(|(_, c)| c.id() != from && c.is_usable(now)),
         )?;
         let chosen = entries[chosen_index].clone();
 
@@ -304,7 +367,7 @@ impl CredentialPool {
         switched.insert(
             session_id.to_string(),
             StickySession {
-                credential_id: chosen.id.clone(),
+                credential_id: chosen.id().to_string(),
                 expires_at_ms: now + self.sticky_ttl_ms,
                 away_since_ms: None,
             },
@@ -319,9 +382,8 @@ impl CredentialPool {
     pub async fn mark_limited(&self, id: &str, cooldown_ms: i64) {
         let now = crate::util::unix_millis();
         let mut entries = self.entries.write().await;
-        if let Some(c) = entries.iter_mut().find(|c| c.id == id) {
-            c.cooldown_until_ms = Some(now + cooldown_ms);
-            c.last_error = format!("rate limited, cooling down {}ms", cooldown_ms);
+        if let Some(c) = entries.iter_mut().find(|c| c.id() == id) {
+            c.set_cooldown(now + cooldown_ms, &format!("rate limited, cooling down {}ms", cooldown_ms));
         }
         drop(entries);
         let mut switched = self.switched.write().await;
@@ -331,9 +393,8 @@ impl CredentialPool {
     /// Clear a credential's cooldown (manual re-enable or successful refresh).
     pub async fn mark_ok(&self, id: &str) {
         let mut entries = self.entries.write().await;
-        if let Some(c) = entries.iter_mut().find(|c| c.id == id) {
-            c.cooldown_until_ms = None;
-            c.last_error.clear();
+        if let Some(c) = entries.iter_mut().find(|c| c.id() == id) {
+            c.clear_cooldown();
         }
     }
 
@@ -341,9 +402,9 @@ impl CredentialPool {
     ///
     /// Used after a successful token refresh so the very next request picks up
     /// the new access token without waiting for a pool reload.
-    pub async fn update_credential(&self, credential: WorkBuddyCredential) -> bool {
+    pub async fn update_credential(&self, credential: C) -> bool {
         let mut entries = self.entries.write().await;
-        if let Some(slot) = entries.iter_mut().find(|c| c.id == credential.id) {
+        if let Some(slot) = entries.iter_mut().find(|c| c.id() == credential.id()) {
             *slot = credential;
             true
         } else {
@@ -356,9 +417,8 @@ impl CredentialPool {
     pub async fn mark_refresh_failed(&self, id: &str, cooldown_ms: i64, message: &str) {
         let now = crate::util::unix_millis();
         let mut entries = self.entries.write().await;
-        if let Some(c) = entries.iter_mut().find(|c| c.id == id) {
-            c.cooldown_until_ms = Some(now + cooldown_ms);
-            c.last_error = message.to_string();
+        if let Some(c) = entries.iter_mut().find(|c| c.id() == id) {
+            c.set_cooldown(now + cooldown_ms, message);
         }
     }
 
@@ -377,14 +437,14 @@ impl CredentialPool {
     /// switch. Health must not change what "default" means.
     pub async fn configured_default_id(&self) -> Option<String> {
         let entries = self.entries.read().await;
-        entries.iter().find(|c| c.enabled).map(|c| c.id.clone())
+        entries.iter().find(|c| c.is_enabled()).map(|c| c.id().to_string())
     }
 
     /// The credential that counts as the configured default (first enabled
     /// entry), for proactive token renewal before selection.
-    pub async fn default_credential(&self) -> Option<WorkBuddyCredential> {
+    pub async fn default_credential(&self) -> Option<C> {
         let entries = self.entries.read().await;
-        entries.iter().find(|c| c.enabled).cloned()
+        entries.iter().find(|c| c.is_enabled()).cloned()
     }
 
     /// Replace the credential list, preserving the sticky bindings.
@@ -400,30 +460,22 @@ impl CredentialPool {
     /// reappearing there as if nothing happened. (A credential that comes back
     /// healthy on its own — a cooldown running out — is *not* such a signal
     /// and keeps its bindings; see [`StickySession::away_since_ms`].)
-    pub async fn reload(&self, credentials: Vec<WorkBuddyCredential>) {
+    pub async fn reload(&self, credentials: Vec<C>) {
         let present: std::collections::HashSet<String> =
-            credentials.iter().map(|c| c.id.clone()).collect();
+            credentials.iter().map(|c| c.id().to_string()).collect();
         let reenabled: std::collections::HashSet<String> = {
             let old = self.entries.read().await;
             credentials
                 .iter()
-                .filter(|c| c.enabled)
-                .filter(|c| old.iter().any(|o| o.id == c.id && !o.enabled))
-                .map(|c| c.id.clone())
+                .filter(|c| c.is_enabled())
+                .filter(|c| old.iter().any(|o| o.id() == c.id() && !o.is_enabled()))
+                .map(|c| c.id().to_string())
                 .collect()
         };
         *self.entries.write().await = credentials;
         self.switched.write().await.retain(|_, s| {
             present.contains(&s.credential_id) && !reenabled.contains(&s.credential_id)
         });
-    }
-
-    /// Reload from the credential store, honouring the selected default's
-    /// ordering. The GUI calls this after a selection change so the running
-    /// proxy picks up the new default without a restart.
-    pub async fn reload_from_store(&self) {
-        self.reload(crate::workbuddy_auth::ordered_credentials())
-            .await;
     }
 
     /// Drop every sticky binding: all sessions return to the default
@@ -448,13 +500,25 @@ impl CredentialPool {
     }
 
     /// A snapshot of all credentials for the GUI credential list.
-    pub async fn snapshot(&self) -> Vec<WorkBuddyCredential> {
+    pub async fn snapshot(&self) -> Vec<C> {
         self.entries.read().await.clone()
+    }
+}
+
+/// WorkBuddy-specific pool helpers: reloading in the GUI's ordered form.
+impl CredentialPool<WorkBuddyCredential> {
+    /// Reload from the WorkBuddy credential store, honouring the selected
+    /// default's ordering. The GUI calls this after a selection change so the
+    /// running proxy picks up the new default without a restart.
+    pub async fn reload_from_store(&self) {
+        self.reload(crate::workbuddy_auth::ordered_credentials())
+            .await;
     }
 }
 
 /// Shared handle used across the request path.
 pub type SharedCredentialPool = Arc<CredentialPool>;
+
 
 #[cfg(test)]
 mod tests {
@@ -705,7 +769,7 @@ mod tests {
     /// An empty pool reports disabled so the legacy path stays untouched.
     #[tokio::test]
     async fn empty_pool_is_disabled() {
-        let p = CredentialPool::empty();
+        let p: CredentialPool = CredentialPool::empty();
         assert!(!p.is_enabled().await);
         assert!(p.pick("claude:s1").await.is_none());
     }

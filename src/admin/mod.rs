@@ -72,6 +72,7 @@ use crate::workbuddy_auth::{self, ApiKeyEntry, WorkBuddyCredential};
 // working.
 pub use crate::admin_state::{current_identity_summary, ProcessInfo};
 
+mod ops_antigravity;
 mod ops_channels;
 mod ops_client_accounts;
 mod ops_dsh;
@@ -82,6 +83,7 @@ mod ops_sessions;
 mod ops_settings;
 mod ops_stats;
 
+pub use ops_antigravity::*;
 pub use ops_channels::*;
 pub use ops_client_accounts::*;
 pub use ops_dsh::*;

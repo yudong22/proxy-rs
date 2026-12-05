@@ -67,6 +67,16 @@ pub fn builtin_presets() -> Vec<ProviderPreset> {
             force_stream: false,
         },
         ProviderPreset {
+            id: "antigravity".to_string(),
+            name: "Antigravity (Google Cloud Code — 研究用小号)".to_string(),
+            chat_completions_url:
+                "https://cloudcode-pa.googleapis.com/v1internal:generateContent".to_string(),
+            models_url: None,
+            models_config_url: None,
+            config_headers: BTreeMap::new(),
+            force_stream: false,
+        },
+        ProviderPreset {
             id: "openai".to_string(),
             name: "OpenAI".to_string(),
             chat_completions_url: "https://api.openai.com/v1/chat/completions".to_string(),

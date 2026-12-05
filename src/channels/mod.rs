@@ -13,6 +13,7 @@
 //! pattern). Nothing here starts or talks to the vendor desktop client.
 
 pub mod doubao;
+pub mod antigravity;
 pub mod doubao_chat;
 pub mod doubao_credential;
 pub mod doubao_login;

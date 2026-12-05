@@ -397,3 +397,21 @@ curl -X POST 'https://cloudcode-pa.googleapis.com/v1internal:streamGenerateConte
 - 三协议兼容代理：[su-kaka/agy2api](https://github.com/su-kaka/agy2api/blob/28145a7ab60435503547fc7347c501424ffa5604/README.md)
 - CLI OAuth 逆向研究：[stravia-ai / antigravity-oauth.md](https://github.com/stravia-ai/straviaplatform/blob/40238e8281ce39165412a0aa8e3e2db9e6429c5a/docs/research/antigravity-oauth.md)
 - CDP 桥接桌面端（另一思路，不走内部 API）：[ythx-101/antigravity-bridge](https://github.com/ythx-101/antigravity-bridge#1)
+
+---
+
+## 10. 实账号验证记录（2026-12）
+
+用真实 Google 小号（free-tier / Google AI Pro Trial，project `aicode-consumers`）跑通并修正：
+
+| 结论 | 细节 |
+|---|---|
+| OAuth 可行 | refresh_token→access_token、`loadCodeAssist`、`fetchAvailableModels` 均成功。 |
+| **UA 版本必须 ≥2.x** | 本机客户端是 **2.38.0**。`antigravity/1.15.8` 会被网关用 **200 + 文本** "This version of Antigravity is no longer supported" 拒绝；`antigravity/2.38.0 darwin/arm64` 通过版本门。默认 UA 已改为 2.38.0，可用 `PROXY_ANTIGRAVITY_UA` 覆盖。 |
+| 版本门检测 | 流式路径里该"拒绝"是一条普通帧；已在主帧与 EOF 尾帧两处识别并转为明确错误（提示改 UA），不再当作助手回答输出。 |
+| 真实模型清单 | `fetchAvailableModels` 实测可用（free-tier）：`gemini-3-flash`、`gemini-3.8-flash-tiered`、`gemini-3.1-flash-lite`、`gemini-3.5-flash-lite`、`gemini-2.5-flash(-thinking/-lite)`、`gemini-4-hydrogen-sonar`。`claude-*`、`gemini-3-pro*` 为 paid-only（`disabled:true`）。静态清单已按此更新。 |
+| 429 语义 | 免费试用额度耗尽时，所有生成类 RPC 返回 429 `RESOURCE_EXHAUSTED`（无 retryDelay）。代理**原样中继 429**（不再包成 502）；这是账号额度状态，非代码问题。 |
+| 三条下游链路 | `/v1/chat/completions`、`/v1/messages`（流+非流）、`/v1/responses` 均已用 mock Gemini 上游验证通过（`tests/antigravity_routing.rs` 5 个用例）。 |
+
+**本地登录工具**：`cargo run --bin ag-login`（交互式：打印授权链接→粘贴回调→换 token→写库），
+`ag-login --print-pair` 输出链接+verifier，`ag-login --code <url> --verifier <v>` 非交互换 token。

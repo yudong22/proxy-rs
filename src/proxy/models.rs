@@ -29,6 +29,21 @@ pub async fn list_models_handler(
         return list_models_via_config(&config, &client, &api_key, &gui_logs, &tag).await;
     }
 
+    // Antigravity's catalog is a fixed ladder in the MVP, served locally.
+    if config.models_flavor == ModelsFlavor::Antigravity {
+        let data = crate::antigravity::model_ids()
+            .into_iter()
+            .map(|id| openai::ModelInfo {
+                id: id.to_string(),
+                object: Some("model".to_string()),
+                created: None,
+                owned_by: Some("antigravity".to_string()),
+            })
+            .collect();
+        let resp = openai::ModelsListResponse { object: None, data };
+        return Ok(Json(pipeline::translate_models_list(resp)).into_response());
+    }
+
     let urls = config.models_urls();
     let mut last_err = None;
 

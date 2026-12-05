@@ -104,6 +104,44 @@ pub(crate) async fn forward_request(
     }
 
 
+    // Antigravity (Google Cloud Code) is a Gemini-shaped `v1internal` gateway,
+    // not OpenAI. It triggers when it is the active provider, or when the
+    // caller asks for it with an `antigravity/<model>` prefix (so Antigravity
+    // coexists with the WorkBuddy pool in one gateway). The dedicated path
+    // translates the body, sends it with the account's OAuth token, and bridges
+    // the Gemini response back to OpenAI frames for the shared pipeline.
+    let ag_model = openai_req
+        .model
+        .strip_prefix("antigravity/")
+        .map(str::to_string);
+    if config.models_flavor == crate::flavor::ModelsFlavor::Antigravity || ag_model.is_some() {
+        if let Some(m) = ag_model {
+            openai_req.model = m;
+        }
+        let Some(ag_pool) = crate::antigravity::pool() else {
+            return Err(ProxyError::Upstream(
+                "Antigravity：账号池未初始化（请重启服务）".to_string(),
+            ));
+        };
+        return forward_antigravity_request(
+            config,
+            client,
+            openai_req,
+            gui_logs,
+            client_model,
+            stats,
+            flavor,
+            streaming,
+            route,
+            start,
+            session,
+            tag,
+            overrides,
+            ag_pool,
+        )
+        .await;
+    }
+
     // The credential chosen for THIS attempt. Starts as the pool's selection
     // (default-first, or the session's sticky replacement); the 4xx handler
     // below may fail over to a different credential and re-enter the loop.
