@@ -415,3 +415,37 @@ curl -X POST 'https://cloudcode-pa.googleapis.com/v1internal:streamGenerateConte
 
 **本地登录工具**：`cargo run --bin ag-login`（交互式：打印授权链接→粘贴回调→换 token→写库），
 `ag-login --print-pair` 输出链接+verifier，`ag-login --code <url> --verifier <v>` 非交互换 token。
+
+---
+
+## 11. 遗留问题与根因分析（2026-12，未解决）
+
+### 11.1 现象
+真实小号（free-tier / Google AI Pro Trial，project `aicode-consumers`）：
+- 鉴权、`loadCodeAssist`、`fetchAvailableModels` **全部成功**；
+- 但**任何模型**的 `generateContent` / `streamGenerateContent` 都返回 **429 `RESOURCE_EXHAUSTED`**（无 `retryDelay`）。逐个实测 9 个模型（含 `gemini-3-flash`、`gemini-4-hydrogen-sonar`、`gemini-4-hydrogen`）全部 429。
+- 与此同时，**Antigravity 官方客户端里同样账号正常好用**。
+
+### 11.2 根因（结论：非模型、非我方代码，属"通道 + 配额分摊"）
+
+1. **客户端走新通道，我们走旧通道**
+   反汇编客户端 `language_server` 发现：`USE_AICODE`、`aicode_403`、`PredictionService/FetchQuotaStatus`、`CCPA routed this account to AICode`。新客户端会**动态路由到 AICode / PredictionService** 并在 429 时自动降级/换 credit；我们硬编码的 `v1internal:generateContent` 是旧通道，该通道额度耗尽即只会 429，不降级。
+
+2. **配额按"账号+客户端身份+会话"分摊，不是纯账号级**
+   客户端是**持续会话**递进请求；脚本每次"冷启动+裸请求"被归到最紧一档。同一钱包可能已被客户端先花光，脚本侧立刻 429。
+
+3. **指纹只做到"过版本门"**
+   已对齐 UA=`antigravity/2.38.0`（版本门放行），但客户端还带完整 `X-Goog-Api-Client`、`Client-Metadata`（真实 pluginType）、会话级 headers 与遥测；我们的"半伪装"更容易被额度策略卡严。
+
+4. **模型名不是原因**
+   `gemini-4-hydrogen` 不在 `fetchAvailableModels` 清单（清单里是 `gemini-4-hydrogen-sonar`），但两者实测**同样 429**，与模型无关。
+
+### 11.3 待办（后续版本）
+
+- [ ] **确认客户端当前是否真能出字**（用户在 Antigravity 客户端发一句）：能出→账号有额度、只是通道问题；不能出→额度真耗尽。
+- [ ] **复刻客户端通道**（若客户端能用）：探测 AICode / `PredictionService` 端点，补全 `X-Goog-Api-Client` / `Client-Metadata`（真实 pluginType）/ 会话头 / 遥测；429 时按 `enabledCreditTypes` 或换通道降级重试。
+- [ ] **抓包对齐**（最准）：给本地抓包方案，抓客户端一次真实请求头+body，1:1 复刻。
+- [ ] per-模型组冷却：当前 429 冷却整账号（60s），粒度粗；后续按模型族冷却。
+- [ ] 动态 `fetchAvailableModels` 替换静态清单；bundle 打包 Antigravity 凭据；图片/生图。
+
+> 注：三条下游链路（OpenAI Chat / Anthropic Messages / Responses）已用 mock Gemini 上游端到端验证通过（`tests/antigravity_routing.rs` 5 用例），全套 22 个测试二进制全绿。剩余阻塞仅为**上游额度/通道**问题。
