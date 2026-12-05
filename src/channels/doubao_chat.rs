@@ -26,6 +26,8 @@
 
 use crate::channels::DoubaoCredential;
 use crate::models::openai;
+use bytes::Bytes;
+use futures::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -736,17 +738,22 @@ fn save_conv(session_key: &str, account_id: &str, reply: &ParsedReply) {
     }
 }
 
-/// Send one chat request and return the aggregated assistant reply.
-///
-/// When `session_key` is given, the request continues the caller's existing
-/// Doubao conversation (same client → same Doubao conversation). Without it
-/// (or on the first turn) a new conversation is created.
-pub async fn chat(
+/// State shared by the buffered and streaming chat paths: the tool-bridge flag
+/// (tool turns must start a fresh upstream conversation) and the request
+/// builder already pointed at the upstream with the caller's body.
+struct PreparedRequest {
+    tools_enabled: bool,
+    builder: reqwest::RequestBuilder,
+}
+
+/// Build the upstream request for one chat call. Both `chat` and `chat_stream`
+/// go through here so headers, cookies and conversation reuse stay identical.
+fn prepare_request(
     client: &reqwest::Client,
     cred: &DoubaoCredential,
     req: &openai::OpenAIRequest,
     session_key: Option<&str>,
-) -> Result<openai::OpenAIResponse, String> {
+) -> PreparedRequest {
     let tools_enabled = req.tools.as_ref().is_some_and(|t| !t.is_empty())
         && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let preamble = render_tool_instructions(req);
@@ -786,8 +793,26 @@ pub async fn chat(
     if !csrf.is_empty() {
         builder = builder.header("x-tt-passport-csrf-token", csrf);
     }
+    PreparedRequest { tools_enabled, builder }
+}
 
-    let resp = builder.send().await.map_err(|e| format!("豆包上游请求失败: {e}"))?;
+/// Send one chat request and return the aggregated assistant reply.
+///
+/// When `session_key` is given, the request continues the caller's existing
+/// Doubao conversation (same client → same Doubao conversation). Without it
+/// (or on the first turn) a new conversation is created.
+pub async fn chat(
+    client: &reqwest::Client,
+    cred: &DoubaoCredential,
+    req: &openai::OpenAIRequest,
+    session_key: Option<&str>,
+) -> Result<openai::OpenAIResponse, String> {
+    let prepared = prepare_request(client, cred, req, session_key);
+    let resp = prepared
+        .builder
+        .send()
+        .await
+        .map_err(|e| format!("豆包上游请求失败: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -802,12 +827,12 @@ pub async fn chat(
     // Remember the conversation so the caller's next turn continues it. Tool
     // turns are self-contained; their envelopes must not poison later context.
     if let Some(key) = session_key {
-        if !tools_enabled {
+        if !prepared.tools_enabled {
             save_conv(key, &cred.id, &parsed);
         }
     }
-    let mut resp = build_response(&req.model, parsed.text.clone());
-    if tools_enabled {
+    let mut resp = build_response(&req.model, parsed.text.clone(), req);
+    if prepared.tools_enabled {
         if let Some(result) = parse_tool_response(&parsed.text, req.tools.as_ref().unwrap()) {
             let (content, calls) = result.map_err(|e| format!("豆包工具调用错误: {e}"))?;
             let choice = &mut resp.choices[0];
@@ -817,6 +842,272 @@ pub async fn chat(
         }
     }
     Ok(resp)
+}
+
+/// Stream a chat reply as OpenAI-compatible `StreamChunk` SSE frames.
+///
+/// The upstream is a browser conversation stream (proprietary SSE). This
+/// bridges it to the same `data: {...}\n\n` frame shape every other provider
+/// emits, so the proxy's existing flavor pipeline can translate it to Chat,
+/// Anthropic or Responses verbatim. Each yielded `Bytes` is one complete SSE
+/// frame; a terminal `data: [DONE]\n\n` is always emitted after the last chunk.
+///
+/// Only incremental text events (`STREAM_CHUNK`, `CHUNK_DELTA`,
+/// `STREAM_MSG_NOTIFY`) are forwarded as deltas. `FULL_MSG_NOTIFY` carries a
+/// full snapshot of the answer and would duplicate already-streamed text, so
+/// it is ignored here (the buffered [`chat`] path still uses it as the
+/// authoritative final text). Conversation identity is recorded opportunistically
+/// from every event so the next turn can still continue the same conversation.
+pub fn chat_stream(
+    client: &reqwest::Client,
+    cred: &DoubaoCredential,
+    req: &openai::OpenAIRequest,
+    session_key: Option<&str>,
+) -> impl futures::Stream<Item = Result<Bytes, String>> + Send + 'static {
+    let prepared = prepare_request(client, cred, req, session_key);
+    let model = req.model.clone();
+    let session_key = session_key.map(str::to_string);
+    let account_id = cred.id.clone();
+    let estimated_input = req.estimate_input_tokens() as u32;
+    let conv_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<ParsedReply>));
+
+    async_stream::stream! {
+        let resp = match prepared.builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                yield Err(format!("豆包上游请求失败: {e}"));
+                return;
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            yield Err(format!("豆包上游 {}: {}", status.as_u16(), truncate(&text, 300)));
+            return;
+        }
+        if std::env::var_os("PROXY_DOUBAO_DEBUG_SSE").is_some() {
+            eprintln!("[doubao streaming upstream connected model={model}]");
+        }
+
+        let bridged = bridge_doubao_sse(
+            resp.bytes_stream(),
+            &model,
+            estimated_input,
+            conv_slot.clone(),
+        );
+        tokio::pin!(bridged);
+        while let Some(item) = bridged.next().await {
+            match item {
+                Ok(frame) => yield Ok(frame),
+                Err(e) => yield Err(e),
+            }
+        }
+
+        // The bridged stream records conversation identity in the shared slot;
+        // mirror the buffered path's tool-turn exception so tool envelopes never
+        // poison a later context.
+        if let Some(key) = session_key {
+            if prepared.tools_enabled {
+                if let Ok(mut map) = CONVS.lock() {
+                    map.remove(&key);
+                }
+            } else if let Ok(reply) = conv_slot.lock() {
+                if let Some(reply) = reply.as_ref() {
+                    save_conv(&key, &account_id, reply);
+                }
+            }
+        }
+    }
+}
+
+/// Pure bridge: turn a byte stream of Doubao's browser SSE into OpenAI
+/// `StreamChunk` SSE frames (ending with `data: [DONE]\n\n`). Kept separate
+/// from the HTTP send so it can be unit-tested against recorded frames.
+fn bridge_doubao_sse(
+    byte_stream: impl futures::Stream<Item = Result<Bytes, impl std::error::Error + Send + Sync + 'static>> + Send + 'static,
+    model: &str,
+    estimated_input: u32,
+    conv_slot: std::sync::Arc<std::sync::Mutex<Option<ParsedReply>>>,
+) -> impl futures::Stream<Item = Result<Bytes, String>> + Send + 'static {
+    let model = model.to_string();
+    async_stream::stream! {
+        tokio::pin!(byte_stream);
+        let mut byte_buffer: Vec<u8> = Vec::new();
+        let mut buffer = String::new();
+        let mut answer = String::new();
+        let mut conv = ParsedReply::default();
+        let mut event = String::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut chunk_index = 0usize;
+        let id = format!("chatcmpl-{}", short_rand());
+        let debug = std::env::var_os("PROXY_DOUBAO_DEBUG_SSE").is_some();
+
+        // One frame → either an error string, or an optional content chunk.
+        let handle = |event: &str, data: &str, answer: &mut String, conv: &mut ParsedReply| -> Result<Option<String>, String> {
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                return Ok(None);
+            }
+            if debug {
+                eprintln!("[doubao raw sse frame]\nevent: {event}\ndata: {}", truncate(data, 10000));
+            }
+            let v: Value = match serde_json::from_str(data) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            if let Some(code) = v.get("code").and_then(|c| c.as_i64()) {
+                if code != 0 {
+                    let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                    return Err(format!("豆包上游错误 {code}: {msg}"));
+                }
+            }
+            record_conversation(&v, conv);
+            // Incremental text only. FULL_MSG_NOTIFY is a full snapshot and
+            // would duplicate the deltas already streamed downstream.
+            if event == "FULL_MSG_NOTIFY" {
+                return Ok(None);
+            }
+            let Some(delta) = text_from_event(event, &v) else {
+                return Ok(None);
+            };
+            if delta.is_empty() {
+                return Ok(None);
+            }
+            answer.push_str(&delta);
+            let chunk = openai::StreamChunk {
+                id: Some(id.clone()),
+                object: Some("chat.completion.chunk".to_string()),
+                created: Some((crate::util::unix_millis() / 1000) as u64),
+                model: Some(model.clone()),
+                choices: vec![openai::StreamChoice {
+                    index: 0,
+                    delta: openai::Delta {
+                        content: Some(delta),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                usage: None,
+            };
+            Ok(serde_json::to_string(&chunk).ok())
+        };
+
+        while let Some(item) = byte_stream.next().await {
+            let bytes = match item {
+                Ok(b) => b,
+                Err(e) => {
+                    yield Err(format!("读取豆包响应失败: {e}"));
+                    return;
+                }
+            };
+            // Network chunks can split a multi-byte UTF-8 character. Hold the
+            // incomplete tail until the next chunk instead of lossy-decoding
+            // each fragment (which would corrupt Chinese text).
+            byte_buffer.extend_from_slice(&bytes);
+            let valid = match std::str::from_utf8(&byte_buffer) {
+                Ok(_) => byte_buffer.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            let text = String::from_utf8_lossy(&byte_buffer[..valid]);
+            buffer.push_str(&text);
+            byte_buffer.drain(..valid);
+            // Guard against an upstream that never terminates a frame.
+            if buffer.len() > 1024 * 1024 {
+                yield Err("豆包上游 SSE 帧过长（未终止）".to_string());
+                return;
+            }
+
+            while let Some(pos) = buffer.find("\n\n") {
+                let frame = buffer[..pos].to_string();
+                buffer.drain(..pos + 2);
+                for line in frame.lines() {
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        event = rest.trim().to_string();
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                    }
+                }
+                if data_lines.is_empty() {
+                    event.clear();
+                    continue;
+                }
+                let data = data_lines.join("\n");
+                data_lines.clear();
+                match handle(&event, &data, &mut answer, &mut conv) {
+                    Ok(Some(json)) => {
+                        yield Ok(Bytes::from(format!("data: {json}\n\n")));
+                        chunk_index += 1;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        yield Err(e);
+                        return;
+                    }
+                }
+                event.clear();
+            }
+        }
+
+        // Flush any incomplete UTF-8 tail at EOF (a valid stream ends on a
+        // character boundary, but be defensive).
+        if !byte_buffer.is_empty() {
+            buffer.push_str(&String::from_utf8_lossy(&byte_buffer));
+            byte_buffer.clear();
+        }
+        // Flush a trailing frame that had no blank line at EOF.
+        if !data_lines.is_empty() && !buffer.trim().is_empty() {
+            let data = data_lines.join("\n");
+            match handle(&event, &data, &mut answer, &mut conv) {
+                Ok(Some(json)) => {
+                    yield Ok(Bytes::from(format!("data: {json}\n\n")));
+                    chunk_index += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    yield Err(e);
+                    return;
+                }
+            }
+        }
+        event.clear();
+
+        // Publish the conversation identity so the caller can persist it.
+        if !conv.conversation_id.is_empty() {
+            if let Ok(mut slot) = conv_slot.lock() {
+                *slot = Some(conv);
+            }
+        }
+
+        // The browser stream carries no token counts. Emit a final usage frame
+        // with estimates so clients that rely on `usage` see real numbers.
+        if chunk_index > 0 {
+            let completion = estimate_tokens(&answer);
+            let usage = openai::Usage {
+                prompt_tokens: estimated_input,
+                completion_tokens: completion,
+                total_tokens: estimated_input + completion,
+                ..Default::default()
+            };
+            let chunk = openai::StreamChunk {
+                id: Some(id.clone()),
+                object: Some("chat.completion.chunk".to_string()),
+                created: Some((crate::util::unix_millis() / 1000) as u64),
+                model: Some(model.clone()),
+                choices: vec![],
+                usage: Some(usage),
+            };
+            if let Ok(json) = serde_json::to_string(&chunk) {
+                yield Ok(Bytes::from(format!("data: {json}\n\n")));
+            }
+        }
+        yield Ok(Bytes::from("data: [DONE]\n\n"));
+    }
+}
+
+/// Rough token estimate for a reply, consistent with
+/// [`openai::OpenAIRequest::estimate_input_tokens`] (≈3.5 chars/token).
+fn estimate_tokens(text: &str) -> u32 {
+    (text.len() as f64 / 3.5).ceil() as u32
 }
 
 /// Everything a reply yields besides the answer text: the upstream conversation
@@ -1078,7 +1369,12 @@ fn parse_tool_response(raw: &str, tools: &[openai::Tool]) -> Option<Result<(Stri
     Some(Ok((content, out)))
 }
 
-fn build_response(model: &str, answer: String) -> openai::OpenAIResponse {
+fn build_response(model: &str, answer: String, req: &openai::OpenAIRequest) -> openai::OpenAIResponse {
+    // The browser conversation stream carries no token counts. Estimate them
+    // with the same heuristic the request side uses so the response is usable
+    // by clients that rely on `usage` (and by the stats DB).
+    let prompt_tokens = req.estimate_input_tokens() as u32;
+    let completion_tokens = estimate_tokens(&answer);
     openai::OpenAIResponse {
         id: Some(format!("chatcmpl-{}", short_rand())),
         object: Some("chat.completion".to_string()),
@@ -1094,7 +1390,12 @@ fn build_response(model: &str, answer: String) -> openai::OpenAIResponse {
             finish_reason: Some("stop".to_string()),
             logprobs: None,
         }],
-        usage: openai::Usage::default(),
+        usage: openai::Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            ..Default::default()
+        },
         system_fingerprint: None,
     }
 }
@@ -1107,6 +1408,78 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drive the pure SSE bridge with recorded Doubao frames and collect every
+    /// byte a client would receive (including the terminal `[DONE]`).
+    async fn drain_bridge(raw: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Option<ParsedReply>>>) {
+        let stream = futures::stream::iter(
+            raw.as_bytes()
+                .chunks(7)
+                .map(|c| Ok::<_, std::io::Error>(Bytes::copy_from_slice(c)))
+                .collect::<Vec<_>>(),
+        );
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let bridged = bridge_doubao_sse(stream, "seed-lite-7b", 12, slot.clone());
+        tokio::pin!(bridged);
+        let mut out = String::new();
+        while let Some(item) = bridged.next().await {
+            out.push_str(&String::from_utf8_lossy(&item.expect("bridge must not error")));
+        }
+        (out, slot)
+    }
+
+    #[tokio::test]
+    async fn bridge_emits_openai_chunks_then_done() {
+        // Two incremental deltas, a FULL snapshot (must be ignored — it would
+        // duplicate text), and an ACK carrying the conversation identity.
+        let raw = concat!(
+            "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_object\":1,\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"你好\"}}}]}}]}\n\n",
+            "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_object\":1,\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"，世界\"}}}]}}]}\n\n",
+            "event: FULL_MSG_NOTIFY\ndata: {\"message\":{\"user_type\":2,\"conversation_id\":\"conv-1\",\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"你好，世界\"}}}]}}\n\n",
+            "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-1\"}}\n\n",
+        );
+        let (out, slot) = drain_bridge(raw).await;
+
+        // Every content frame parses as an OpenAI StreamChunk.
+        let deltas: Vec<String> = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .filter_map(|d| serde_json::from_str::<openai::StreamChunk>(d).ok())
+            .filter_map(|c| c.choices.first()?.delta.content.clone())
+            .collect();
+        assert_eq!(deltas, ["你好", "，世界"], "no duplicated FULL snapshot");
+
+        // The full snapshot's text must never appear twice.
+        assert_eq!(out.matches("你好，世界").count(), 0);
+
+        // A usage frame with nonzero estimates and the terminator are present.
+        let usage = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<openai::StreamChunk>(d).ok())
+            .find_map(|c| c.usage);
+        let usage = usage.expect("usage frame emitted");
+        assert_eq!(usage.prompt_tokens, 12);
+        assert!(usage.completion_tokens > 0);
+        assert_eq!(usage.total_tokens, 12 + usage.completion_tokens);
+        assert!(out.contains("data: [DONE]\n\n"), "stream terminates");
+
+        // Conversation identity was captured for the next turn.
+        let reply = slot.lock().unwrap();
+        assert_eq!(reply.as_ref().unwrap().conversation_id, "conv-1");
+    }
+
+    #[tokio::test]
+    async fn bridge_surfaces_business_error_inside_stream() {
+        let raw = "event: X\ndata: {\"code\":710012001,\"message\":\"登录已过期\"}\n\n";
+        let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(raw.as_bytes()))]);
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let bridged = bridge_doubao_sse(stream, "seed-lite-7b", 5, slot);
+        tokio::pin!(bridged);
+        let err = bridged.next().await.expect("an error item is yielded").unwrap_err();
+        assert!(err.contains("710012001") && err.contains("登录已过期"));
+    }
 
     /// The SSE carries the conversation identity in `SSE_ACK`; capturing it is
     /// what lets the next turn continue the same Doubao conversation.

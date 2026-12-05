@@ -48,6 +48,41 @@ pub(crate) async fn forward_request(
         if let Some(m) = doubao_model {
             openai_req.model = m;
         }
+        if streaming {
+            // Bridge the browser conversation stream into OpenAI StreamChunk
+            // frames, then let the normal flavor pipeline translate and record
+            // it. Errors are surfaced *inside* the stream (HTTP 200 + an error
+            // frame) so already-emitted text is not lost on a late failure.
+            let upstream = crate::channels::doubao_chat::chat_stream(
+                &client,
+                &cred,
+                &openai_req,
+                Some(&session.session_id),
+            )
+            .map(|item| item.map_err(std::io::Error::other));
+            let sse = create_flavor_sse_stream(
+                upstream,
+                flavor,
+                openai_req.model.clone(),
+                client_model,
+                route,
+                start,
+                Instant::now(),
+                gui_logs,
+                stats,
+                session,
+                tag,
+                overrides,
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert("Content-Type", HeaderValue::from_static("text/event-stream"));
+            headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
+            headers.insert("Connection", HeaderValue::from_static("keep-alive"));
+            if flavor.sse_allows_cors() {
+                headers.insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
+            }
+            return Ok((headers, Body::from_stream(sse)).into_response());
+        }
         let resp = crate::channels::doubao_chat::chat(&client, &cred, &openai_req, Some(&session.session_id))
             .await
             .map_err(ProxyError::Upstream)?;
