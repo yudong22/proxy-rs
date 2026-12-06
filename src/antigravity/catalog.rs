@@ -17,6 +17,17 @@ pub struct AgModel {
     pub display_name: String,
     pub remaining_fraction: Option<f64>,
     pub disabled: bool,
+    /// Context window from the upstream `maxTokens` (1M on every serving model).
+    pub context_window: Option<u64>,
+    /// Max output tokens from the upstream `maxOutputTokens`.
+    pub max_output_tokens: Option<u64>,
+    /// `supportsImages` as reported by the gateway.
+    pub supports_images: bool,
+    /// `supportsThinking` as reported by the gateway.
+    pub supports_thinking: bool,
+    /// The gateway accepts audio parts when any `supportedMimeTypes` entry is
+    /// `audio/*`; all current models advertise mp3/flac/aac/wav/etc.
+    pub supports_audio: bool,
 }
 
 /// `POST /v1internal:fetchAvailableModels {"project": ...}` via one account.
@@ -47,6 +58,24 @@ pub async fn fetch_models(client: &reqwest::Client, cred: &AntigravityCredential
                 .and_then(|q| q.get("remainingFraction"))
                 .and_then(Value::as_f64),
             disabled: m.get("disabled").and_then(Value::as_bool).unwrap_or(false),
+            context_window: m.get("maxTokens").and_then(Value::as_u64),
+            max_output_tokens: m.get("maxOutputTokens").and_then(Value::as_u64),
+            supports_images: m
+                .get("supportsImages")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            supports_thinking: m
+                .get("supportsThinking")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            supports_audio: m
+                .get("supportedMimeTypes")
+                .and_then(Value::as_object)
+                .map(|t| {
+                    t.iter()
+                        .any(|(k, v)| v.as_bool().unwrap_or(false) && k.starts_with("audio/"))
+                })
+                .unwrap_or(false),
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));

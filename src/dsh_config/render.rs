@@ -64,6 +64,35 @@ const ENUMERATED_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhig
 ///
 /// Inline flow scalars are used for `input`/`reasoningEfforts`, which keeps each
 /// model's fields on simple single lines while staying ordinary YAML.
+/// Render the `input` capability list for one model, or `None` when the model
+/// states nothing (leaving DSH on the route's `defaultInput`).
+///
+/// **Only `text` and `image` may appear.** DSH's pi-ai adapter gates modalities
+/// through a closed `MODALITY_GATE` (`{text, image}`) and rejects anything else
+/// outright — its own test asserts `input: ['audio']` throws. Audio support
+/// therefore cannot be declared here; it travels as a name suffix instead
+/// (see [`audio_note`]) so the picker still tells the user the model takes
+/// audio without emitting a config the harness refuses to load.
+pub(crate) fn render_input_list(m: &DshModel) -> Option<String> {
+    let images = m.supports_images?;
+    let mut kinds = vec!["text"];
+    if images {
+        kinds.push("image");
+    }
+    Some(format!("[ {} ]", kinds.join(", ")))
+}
+
+/// Suffix noting audio input, for the model's display name.
+///
+/// DSH has no audio modality (`MODALITY_GATE` is `{text, image}` and its own
+/// test asserts `input: ['audio']` throws), so this is documentation for the
+/// operator rather than a capability the harness acts on: the gateway *does*
+/// accept `audio/*` parts — see Antigravity's `supportedMimeTypes` — and this
+/// is where they learn it.
+pub(crate) fn audio_note_of(supports_audio: Option<bool>) -> Option<&'static str> {
+    (supports_audio == Some(true)).then_some("支持音频")
+}
+
 pub(crate) fn render_models_block(models: &[DshModel], key_indent: usize) -> Vec<String> {
     let item = " ".repeat(key_indent + 2);
     let field = " ".repeat(key_indent + 4);
@@ -79,12 +108,7 @@ pub(crate) fn render_models_block(models: &[DshModel], key_indent: usize) -> Vec
         if let Some(mt) = m.max_tokens {
             out.push(format!("{field}maxTokens: {mt}"));
         }
-        if let Some(images) = m.supports_images {
-            let input = if images {
-                "[ text, image ]"
-            } else {
-                "[ text ]"
-            };
+        if let Some(input) = render_input_list(m) {
             out.push(format!("{field}input: {input}"));
         }
         if let Some(efforts) = render_reasoning_efforts(m) {

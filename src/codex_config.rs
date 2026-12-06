@@ -616,6 +616,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             supports_images: None,
+            supports_audio: None,
             supports_reasoning: None,
             points_ratio: None,
             free_badge: None,

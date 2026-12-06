@@ -151,6 +151,28 @@ pub async fn fetch_antigravity_models(client: &reqwest::Client) -> Result<Value>
                         "name": m.display_name,
                         "points_ratio": null,
                         "quota_remaining": m.remaining_fraction,
+                        // Capabilities are taken from the gateway's own
+                        // `fetchAvailableModels` answer rather than assumed:
+                        // every serving model reports 1M context, image support
+                        // and an `audio/*` mime entry.
+                        "context_window": m.context_window,
+                        "max_output_tokens": m.max_output_tokens,
+                        "supports_images": m.supports_images,
+                        "supports_audio": m.supports_audio,
+                        "supports_reasoning": m.supports_thinking,
+                        // Gemini's thinking budget maps cleanly onto the three
+                        // tiers DSH/Codex understand, so the picker gets a real
+                        // Effort menu instead of the historical single `high`.
+                        "reasoning_efforts": if m.supports_thinking {
+                            Some(vec!["low", "medium", "high"])
+                        } else {
+                            None
+                        },
+                        "default_reasoning_effort": if m.supports_thinking {
+                            Some("medium")
+                        } else {
+                            None
+                        },
                     })
                 })
                 .collect();

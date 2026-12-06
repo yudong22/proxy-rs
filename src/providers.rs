@@ -118,6 +118,11 @@ pub struct GuiModel {
     pub max_output_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_images: Option<bool>,
+    /// The upstream accepts `input_audio` parts. `None` omits the capability
+    /// rather than claiming it: a client that offers an audio picker for a model
+    /// that cannot take audio fails at the gateway, not in the picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_reasoning: Option<bool>,
     /// Per-model credit consumption ratio, parsed from the upstream `credits`
@@ -404,6 +409,7 @@ async fn openai_list_models(
             context_window: None,
             max_output_tokens: None,
             supports_images: None,
+            supports_audio: None,
             supports_reasoning: None,
             points_ratio: None,
             free_badge: None,
@@ -493,6 +499,10 @@ async fn fetch_workbuddy_models(
             context_window,
             max_output_tokens: max_output,
             supports_images: m.supports_images,
+            // WorkBuddy's model list exposes no audio capability, so the field
+            // stays absent rather than being guessed. Antigravity populates it
+            // from its own `supportedMimeTypes`.
+            supports_audio: None,
             supports_reasoning: m.supports_reasoning,
             points_ratio: parse_credits_ratio(&m.credits),
             free_badge: parse_free_badge(&m.tags),

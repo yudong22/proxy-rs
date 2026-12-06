@@ -185,6 +185,7 @@ agent-default-model:
             context_window: None,
             max_tokens: None,
             supports_images: None,
+            supports_audio: None,
             supports_reasoning: None,
             reasoning_efforts: Vec::new(),
             points_ratio: None,
@@ -292,6 +293,7 @@ agent-default-model:
             context_window: Some(1_000_000),
             max_tokens: Some(128_000),
             supports_images: Some(true),
+            supports_audio: None,
             supports_reasoning: Some(true),
             reasoning_efforts: Vec::new(),
             points_ratio: None,
@@ -355,6 +357,35 @@ agent-default-model:
         assert_eq!(render_reasoning_efforts(&plain), None);
     }
 
+    /// Antigravity-style models advertise audio, but DSH's pi-ai adapter gates
+    /// modalities through a closed `{text, image}` set and throws on anything
+    /// else (`input: ['audio']`). Audio therefore must reach the model list as a
+    /// name suffix, never as a modality — emitting it would make the whole
+    /// profile unloadable.
+    #[test]
+    fn audio_capability_is_named_not_declared_as_a_modality() {
+        let m = DshModel {
+            id: "antigravity/gemini-4-hydrogen-sonar".into(),
+            name: Some("sonar".into()),
+            context_window: Some(1_048_576),
+            max_tokens: Some(65_536),
+            supports_images: Some(true),
+            supports_audio: Some(true),
+            supports_reasoning: Some(true),
+            reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            points_ratio: None,
+            free_badge: None,
+        };
+        let out = upsert_provider(PATCH, "http://127.0.0.1:3457/v1", &[m]).unwrap();
+        assert!(out.contains("input: [ text, image ]"), "{out}");
+        assert!(
+            !out.contains("audio"),
+            "an `audio` modality would be rejected by DSH: {out}"
+        );
+        assert!(out.contains("contextWindow: 1048576"), "{out}");
+        assert!(out.contains("reasoningEfforts: { low: low, medium: medium, high: high }"), "{out}");
+    }
+
     #[test]
     fn upsert_omits_unknown_capability_rather_than_inventing_it() {
         let out = upsert_provider(PATCH, "http://127.0.0.1:3457/v1", &[model("plain")]).unwrap();
@@ -378,6 +409,7 @@ agent-default-model:
             context_window: Some(200_000),
             max_output_tokens: Some(8_192),
             supports_images: Some(true),
+            supports_audio: None,
             supports_reasoning: None,
             points_ratio: Some(0.0),
             free_badge: Some("限时免费".into()),
@@ -394,6 +426,7 @@ agent-default-model:
             context_window: Some(200_000),
             max_output_tokens: Some(32_768),
             supports_images: Some(true),
+            supports_audio: None,
             supports_reasoning: Some(true),
             points_ratio: Some(0.29),
             free_badge: None,

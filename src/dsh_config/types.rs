@@ -17,6 +17,9 @@ pub struct DshModel {
     /// `true` writes `[ text, image ]`; `false` writes `[ text ]`; `None` omits
     /// the key so DSH falls back to the route's `defaultInput`.
     pub supports_images: Option<bool>,
+    /// The upstream accepts audio input. Only folded into `input` when the
+    /// renderer also knows DSH can name audio; see `render_models_block`.
+    pub supports_audio: Option<bool>,
     /// `true` declares reasoning levels; `None` omits the key, which leaves the
     /// model without an Effort menu rather than inventing capability.
     pub supports_reasoning: Option<bool>,
@@ -60,12 +63,20 @@ pub fn to_dsh_model(m: &crate::providers::GuiModel) -> DshModel {
         (Some(n), None, None) => Some(n.clone()),
         (None, _, _) => None,
     };
+    // Audio cannot go in `input` (DSH's modality gate is text/image only), so
+    // it is surfaced in the display name where the operator still sees it.
+    let name = match (name, super::render::audio_note_of(m.supports_audio)) {
+        (Some(n), Some(note)) => Some(format!("{n} · {note}")),
+        (None, Some(note)) => Some(note.to_string()),
+        (n, None) => n,
+    };
     DshModel {
         id: m.id.clone(),
         name,
         context_window: m.context_window,
         max_tokens: m.max_output_tokens,
         supports_images: m.supports_images,
+        supports_audio: m.supports_audio,
         supports_reasoning: m.supports_reasoning,
         reasoning_efforts: m.reasoning_efforts.clone().unwrap_or_default(),
         points_ratio: m.points_ratio,

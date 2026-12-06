@@ -182,7 +182,10 @@ pub(crate) const HARNESS_REWRITES: &[(&str, &str)] = &[
 /// Whether `text` carries any rejected DSH literal. Cheap `contains` checks so
 /// the common (already-clean) path allocates nothing.
 fn has_harness_identity(text: &str) -> bool {
-    HARNESS_REWRITES.iter().any(|(from, _)| text.contains(from))
+    let lower = text.to_ascii_lowercase();
+    HARNESS_REWRITES
+        .iter()
+        .any(|(from, _)| lower.contains(&from.to_ascii_lowercase()))
 }
 
 /// Rewrite every gateway-rejected DSH literal in `text`. Returns `None` when
@@ -196,9 +199,33 @@ pub(crate) fn neutralize_harness_identity(text: &str) -> Option<String> {
     }
     let mut out = text.to_string();
     for (from, to) in HARNESS_REWRITES {
-        out = out.replace(from, to);
+        out = replace_case_insensitive(&out, from, to);
     }
     Some(out)
+}
+
+/// `str::replace`, but case-insensitive.
+///
+/// The gateway's check does not care about case: `"you are an ai agent powered
+/// by deepseek harness"` is rejected exactly like the canonical capitalisation
+/// (verified live). Exact matching would therefore let a lower-cased prompt
+/// through the rewrite and straight into the same rejection.
+fn replace_case_insensitive(haystack: &str, from: &str, to: &str) -> String {
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_from = from.to_ascii_lowercase();
+    if !lower_hay.contains(&lower_from) {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut idx = 0;
+    while let Some(pos) = lower_hay[idx..].find(&lower_from) {
+        let start = idx + pos;
+        out.push_str(&haystack[idx..start]);
+        out.push_str(to);
+        idx = start + from.len();
+    }
+    out.push_str(&haystack[idx..]);
+    out
 }
 
 /// Rewrite a system message's content whatever shape it arrived in.

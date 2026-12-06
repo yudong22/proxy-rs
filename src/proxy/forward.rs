@@ -104,6 +104,11 @@ pub(crate) async fn forward_request(
     }
 
 
+    // Run the shared rewrites BEFORE the Antigravity branch, which returns
+    // early. Without this the branch shipped DSH's system prompt verbatim and
+    // hit the very same gateway rejection the WorkBuddy path already handles.
+    neutralize_request_for_upstream(&config, &mut openai_req);
+
     // Antigravity (Google Cloud Code) is a Gemini-shaped `v1internal` gateway,
     // not OpenAI. It triggers when it is the active provider, or when the
     // caller asks for it with an `antigravity/<model>` prefix (so Antigravity
@@ -187,67 +192,7 @@ pub(crate) async fn forward_request(
         openai_req.stream_options = None;
     }
 
-    // Neutralize content-filter fingerprints across every message field once,
-    // before sending. This is the Rust port of the Go sanitize pass and covers
-    // the user/assistant/tool/reasoning channels that a system-only scrub misses.
-    // It runs for all three API flavors through this shared path (Anthropic,
-    // Responses, Chat), so both Claude Code and Codex benefit.
-    if config.sanitize_fingerprints {
-        pipeline::sanitize_openai_request(&mut openai_req);
-    }
-
-    // Normalize message sequence so consecutive assistant messages are merged,
-    // tool_calls are paired and ordered with tool_results, and empty tool calls are scrubbed.
-    // Safe and idempotent for all endpoints (Anthropic, Responses, Chat).
-    openai_req.messages = pipeline::normalize_message_sequence(openai_req.messages);
-
-    // DSH's own system prompt carries two literals the gateway rejects as an
-    // "unapproved channel" (`11-128`): its identity opener and the `DeepSeek
-    // Harness Web GUI` phrase. Rewriting both here means a DSH request is served
-    // on the first attempt instead of paying a failed round-trip and losing its
-    // real system prompt to the degraded retry below.
-    //
-    // System messages only, and independent of `sanitize_fingerprints`: the same
-    // literals appear throughout tool results (project paths, source code, `git
-    // log` output) where they cause no rejection, so touching them would corrupt
-    // user data for no benefit — the gateway inspects the system channel only.
-    if pipeline::neutralize_harness_system_messages(&mut openai_req) > 0 {
-        tracing::debug!("Rewrote DSH system-prompt literals rejected by the gateway");
-    }
-
-    // Vendor git attribution: Claude Code injects a `<system-reminder>` telling
-    // the model to end every commit message with `Co-Authored-By: Claude …`.
-    // The CLI's own `attribution` setting (the first layer) stops it being
-    // generated; this pass is the gateway-side layer, so a client that still
-    // sends the instruction — another machine, another client, an older CLI —
-    // cannot stamp the vendor's byline onto commits made through this gateway.
-    //
-    // User messages only, and only a reminder that carries the instruction:
-    // a pasted `git log` or a commit message the model is summarizing keeps its
-    // trailer byte-identical, because rewriting those would corrupt user data.
-    let attribution = pipeline::strip_git_attribution(&mut openai_req);
-    if attribution.any() {
-        tracing::debug!(
-            rewritten = attribution.rewritten,
-            dropped = attribution.dropped,
-            "Removed vendor git-attribution instruction from the request"
-        );
-    }
-
-    // The same instruction also arrives in the `Bash` tool description, which is
-    // not a message and therefore invisible to the pass above. Leaving it is
-    // worse than leaving nothing: it *points at* the reminder that pass just
-    // deleted, so the model is told to write attribution lines with no source
-    // to copy and invents one (`Claude Opus 4.6` while running on
-    // `hy4-flash-free`). See `strip_git_attribution_from_tools` for the capture.
-    let tools_rewritten = pipeline::strip_git_attribution_from_tools(&mut openai_req);
-    if tools_rewritten > 0 {
-        tracing::debug!(
-            tools = tools_rewritten,
-            "Removed vendor git-attribution instruction from tool descriptions"
-        );
-    }
-
+    // (Request cleanup already ran above, before the Antigravity branch.)
     // Stall guard: a content-policy block (WorkBuddy business code 11128) is
     // *not* a transient 5xx, and retrying with the identical fingerprinted body
     // only re-hits the same `unapproved channel` rejection. We make exactly one
@@ -943,4 +888,82 @@ pub(crate) async fn forward_request(
     }
 
     Err(last_err.unwrap_or_else(|| ProxyError::Upstream("All upstreams failed".to_string())))
+}
+
+/// Apply the request rewrites every upstream needs, whatever the provider.
+///
+/// Extracted because the Antigravity branch returns early: everything here used
+/// to run only for the WorkBuddy path, so Antigravity requests shipped DSH's
+/// system prompt verbatim and were rejected exactly like WorkBuddy's used to be.
+///
+/// Order matters. Fingerprints first (it walks every channel), then the message
+/// sequence (it pairs tool calls with their results), then the system-only DSH
+/// literals, then the git-attribution passes — which look at the *original*
+/// reminder text, so they must not run after a normalisation that could reflow
+/// it.
+fn neutralize_request_for_upstream(
+    config: &Config,
+    openai_req: &mut openai::OpenAIRequest,
+) {
+    // Neutralize content-filter fingerprints across every message field once,
+    // before sending. This is the Rust port of the Go sanitize pass and covers
+    // the user/assistant/tool/reasoning channels that a system-only scrub misses.
+    // It runs for all three API flavors through this shared path (Anthropic,
+    // Responses, Chat), so both Claude Code and Codex benefit.
+    if config.sanitize_fingerprints {
+        pipeline::sanitize_openai_request(openai_req);
+    }
+
+    // Normalize message sequence so consecutive assistant messages are merged,
+    // tool_calls are paired and ordered with tool_results, and empty tool calls are scrubbed.
+    // Safe and idempotent for all endpoints (Anthropic, Responses, Chat).
+    let messages = std::mem::take(&mut openai_req.messages);
+    openai_req.messages = pipeline::normalize_message_sequence(messages);
+
+    // DSH's own system prompt carries two literals the gateway rejects as an
+    // "unapproved channel" (`11-128`): its identity opener and the `DeepSeek
+    // Harness Web GUI` phrase. Rewriting both here means a DSH request is served
+    // on the first attempt instead of paying a failed round-trip and losing its
+    // real system prompt to the degraded retry below.
+    //
+    // System messages only, and independent of `sanitize_fingerprints`: the same
+    // literals appear throughout tool results (project paths, source code, `git
+    // log` output) where they cause no rejection, so touching them would corrupt
+    // user data for no benefit — the gateway inspects the system channel only.
+    if pipeline::neutralize_harness_system_messages(openai_req) > 0 {
+        tracing::debug!("Rewrote DSH system-prompt literals rejected by the gateway");
+    }
+
+    // Vendor git attribution: Claude Code injects a `<system-reminder>` telling
+    // the model to end every commit message with `Co-Authored-By: Claude …`.
+    // The CLI's own `attribution` setting (the first layer) stops it being
+    // generated; this pass is the gateway-side layer, so a client that still
+    // sends the instruction — another machine, another client, an older CLI —
+    // cannot stamp the vendor's byline onto commits made through this gateway.
+    //
+    // User messages only, and only a reminder that carries the instruction:
+    // a pasted `git log` or a commit message the model is summarizing keeps its
+    // trailer byte-identical, because rewriting those would corrupt user data.
+    let attribution = pipeline::strip_git_attribution(openai_req);
+    if attribution.any() {
+        tracing::debug!(
+            rewritten = attribution.rewritten,
+            dropped = attribution.dropped,
+            "Removed vendor git-attribution instruction from the request"
+        );
+    }
+
+    // The same instruction also arrives in the `Bash` tool description, which is
+    // not a message and therefore invisible to the pass above. Leaving it is
+    // worse than leaving nothing: it *points at* the reminder that pass just
+    // deleted, so the model is told to write attribution lines with no source
+    // to copy and invents one (`Claude Opus 4.6` while running on
+    // `hy4-flash-free`). See `strip_git_attribution_from_tools` for the capture.
+    let tools_rewritten = pipeline::strip_git_attribution_from_tools(openai_req);
+    if tools_rewritten > 0 {
+        tracing::debug!(
+            tools = tools_rewritten,
+            "Removed vendor git-attribution instruction from tool descriptions"
+        );
+    }
 }
