@@ -55,3 +55,42 @@ DSH 与 Codex 的"一键写入"改为带上 **`antigravity/` 模型**，并**移
 - 新增 `tests/antigravity_catalog.rs`：模型/额度走账号池，断言 Bearer、端点、落库。
 - 真实账号 live 检查：`source="live" models=11`、额度读取成功、生成返回 `PONG`。
 - 全套 `cargo test` 通过；`npm run check:ui` 通过。
+
+---
+
+## 附：发布前实测发现并修掉的三个真 bug
+
+发版后按"试试工具调用"实测，发现三处**此前只在 mock 上游下验证过、真实上游必然踩到**的问题。
+
+### 7.1 流式响应整体丢帧（最严重）
+
+真实网关用 **CRLF** 分隔 SSE 帧（`\r\n\r\n`），而桥接代码先找 `\n\n` 再替换 `\r`。`\r\n\r\n` 里**并不存在** `\n\n`，于是每一帧都留在缓冲区里，整条流只吐出一个 `[DONE]`——文字、思考、工具调用全部消失。
+
+既有测试只喂 `\n\n` 的帧，所以一直是绿的。修复：每次读入后先做 `\r\n → \n` 规范化再查找分隔符；补 `bridge_understands_crlf_framing` 用例。
+
+### 7.2 流式工具调用的 `finish_reason` 错成 `stop`
+
+`stream_chunk_from_gemini` 调用 `finish_reason(v, false)` 把"本流出现过工具调用"硬编码成 `false`。客户端据此认为这轮是纯文本结束，不会执行工具。改为按已发出的工具调用数判断。
+
+### 7.3 工具结果回传 400：缺 `thought_signature`
+
+Gemini 要求把产生工具调用的那一轮里的 `thoughtSignature` 原样带回到 `functionCall` 所在的 part，否则：
+
+```
+400 INVALID_ARGUMENT: Function call is missing a thought_signature in functionCall parts...
+```
+
+而 OpenAI 的工具调用结构里**没有**这个字段。做法：把签名编码进 `tool_call.id`（`call_x__ts__<sig>`）随客户端往返，下一轮回传时再还原到 part 上，`functionCall.id` 保持干净。
+
+实测（真实账号，两轮往返）：
+
+```
+turn1 id = call_8081132780852150615__ts__EqsBCqgB…
+turn2 answer = "The current weather in Beijing is sunny with a temperature of 3°C."
+```
+
+### 7.4 附带修复：热应用后账号池永久为空
+
+`install_pool` 用 `OnceLock`，注释写着"每次代理重启重读"，但 `OnceLock` 是**首次调用后永久忽略**。桌面端热应用设置会再调一次，新池被静默丢弃，于是运行中的进程一直持有启动时的空快照——表现就是"凭据文件明明是好的，却报没有可用账号"。改用 `RwLock` 实现真正的替换，并补回归用例。
+
+对应测试：`tests/live_antigravity_tools.rs`（3 个 live 用例：非流式、流式、往返）、`bridge_understands_crlf_framing`、`thought_signature_round_trips_through_the_tool_call_id`、`signature_is_read_from_the_part_not_the_call`、`tool_call_turn_replays_the_signature`、`reinstalling_the_pool_replaces_the_previous_snapshot`。

@@ -308,12 +308,20 @@ fn bridge_gemini_sse(
             };
             buffer.push_str(&String::from_utf8_lossy(&byte_buffer[..valid]));
             byte_buffer.drain(..valid);
+            // SSE frames are separated by a blank line, which over the wire is
+            // `\r\n\r\n` (Gemini's gateway uses CRLF). Normalise once per read,
+            // then search for `\n\n` only. Searching for `\n\n` *without*
+            // normalising is the bug this guards: `\r\n\r\n` contains no `\n\n`,
+            // so every frame stayed buffered and the stream yielded nothing but
+            // the terminal `[DONE]` — no text, no tool calls.
+            if buffer.contains('\r') {
+                buffer = buffer.replace("\r\n", "\n");
+            }
             if buffer.len() > 1024 * 1024 {
                 yield Err(AgError { status: 502, status_str: String::new(),
                     message: "上游 SSE 帧过长（未终止）".to_string(), retry_after_ms: None });
                 return;
             }
-            // Normalise CRLF so the frame separator is always "\n\n".
             while let Some(pos) = buffer.find("\n\n") {
                 let frame = buffer[..pos].replace('\r', "");
                 buffer.drain(..pos + 2);
@@ -430,6 +438,25 @@ mod tests {
         assert!(joined.contains("\"Hel\""));
         assert!(joined.contains("\"lo\""));
         assert!(joined.ends_with("data: [DONE]\n\n"));
+    }
+
+    /// The real gateway separates SSE frames with CRLF (`\r\n\r\n`), and a
+    /// `\r\n\r\n` blank line contains no `\n\n` — so searching for `\n\n`
+    /// without normalising first matched nothing and the whole stream collapsed
+    /// to a lone `[DONE]`. Text, reasoning and tool calls all vanished.
+    #[tokio::test]
+    async fn bridge_understands_crlf_framing() {
+        use futures::stream;
+        let frames = concat!(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}}\r\n\r\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{},\"id\":\"call_1\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1}}}\r\n\r\n",
+        );
+        let src = stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(frames))]);
+        let out: Vec<_> = bridge_gemini_sse(src, "m").collect().await;
+        let joined: String = out.into_iter().map(|r| String::from_utf8(r.unwrap().to_vec()).unwrap()).collect();
+        assert!(joined.contains("\"Hi\""), "text lost under CRLF framing: {joined}");
+        assert!(joined.contains("call_1"), "tool call lost under CRLF framing: {joined}");
+        assert!(joined.contains("tool_calls"), "finish_reason should be tool_calls: {joined}");
     }
 }
 

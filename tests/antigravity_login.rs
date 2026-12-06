@@ -179,3 +179,37 @@ async fn loopback_callback_captures_the_code_and_finishes_the_login() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A proxy restart must be able to *replace* the process-global pool.
+///
+/// Regression: `install_pool` used a `OnceLock`, so the first (empty) pool won
+/// forever. The desktop re-runs startup wiring on a hot-applied setting change,
+/// so the gateway kept answering "no usable account" while the credential file
+/// was plainly populated.
+#[tokio::test]
+async fn reinstalling_the_pool_replaces_the_previous_snapshot() {
+    use proxy_rs::antigravity::{self as ag, AntigravityCredential};
+    use proxy_rs::session_pool::CredentialPool;
+    use std::sync::Arc;
+
+    let empty = ag::install_pool(Arc::new(CredentialPool::<AntigravityCredential>::new(vec![])));
+    assert!(empty.pick("s").await.is_none(), "empty pool must have nothing to pick");
+
+    let cred = AntigravityCredential {
+        id: "ag-reinstall".into(),
+        label: "later".into(),
+        access_token: "ya29.x".into(),
+        refresh_token: "1//x".into(),
+        expires_at_ms: Some(proxy_rs::util::unix_millis() + 3_600_000),
+        project_id: "p".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let installed = ag::install_pool(Arc::new(CredentialPool::new(vec![cred])));
+    let picked = installed.pick("s").await.expect("the reinstalled pool must serve the new account");
+    assert_eq!(picked.id, "ag-reinstall");
+
+    // And the process-global handle the request path reads must be the new one.
+    let live = ag::pool().expect("pool installed");
+    assert_eq!(live.pick("s").await.map(|c| c.id).as_deref(), Some("ag-reinstall"));
+}

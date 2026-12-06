@@ -94,10 +94,23 @@ pub fn to_gemini(
                         let mut fc = Map::new();
                         fc.insert("name".into(), json!(call.function.name));
                         fc.insert("args".into(), args);
-                        if !call.id.is_empty() {
-                            fc.insert("id".into(), json!(call.id));
+                        let (call_id, signature) = split_signature_from_id(&call.id);
+                        if !call_id.is_empty() {
+                            fc.insert("id".into(), json!(call_id));
                         }
-                        parts.push(json!({"functionCall": Value::Object(fc)}));
+                        // Gemini requires the `thoughtSignature` from the turn
+                        // that produced the call to come back on the part;
+                        // omitting it is a hard 400 ("Function call is missing a
+                        // thought_signature"). We stash it in the tool-call id
+                        // on the way out (see `tool_call_from_part`) and
+                        // restore it here, because the OpenAI wire format has no
+                        // field for it.
+                        let mut part = Map::new();
+                        part.insert("functionCall".into(), Value::Object(fc));
+                        if let Some(sig) = signature {
+                            part.insert("thoughtSignature".into(), json!(sig));
+                        }
+                        parts.push(Value::Object(part));
                     }
                 }
                 if !parts.is_empty() {
@@ -371,7 +384,7 @@ pub fn from_gemini(v: &Value, model: &str, id: &str, created: u64) -> openai::Op
     if let Some(parts) = candidate_parts(v) {
         for part in parts {
             if let Some(fc) = part.get("functionCall") {
-                tool_calls.push(tool_call_from_function_call(fc, tool_calls.len()));
+                tool_calls.push(tool_call_from_part(part, fc, tool_calls.len()));
                 continue;
             }
             let Some(t) = part.get("text").and_then(Value::as_str) else {
@@ -475,7 +488,11 @@ pub fn stream_chunk_from_gemini(
         }
     }
 
-    let finish = finish_reason(v, false);
+    // `index_start` counts tool calls already emitted earlier in this stream, so
+    // a stream that produced calls in an earlier frame still ends `tool_calls`.
+    // This frame's own calls are in `delta_calls`.
+    let has_tools = index_start > 0 || !delta_calls.is_empty();
+    let finish = finish_reason(v, has_tools);
     let has_finish = v
         .get("candidates")
         .and_then(Value::as_array)
@@ -531,7 +548,32 @@ fn candidate_parts(v: &Value) -> Option<&Vec<Value>> {
         .and_then(Value::as_array)
 }
 
-fn tool_call_from_function_call(fc: &Value, index: usize) -> openai::ToolCall {
+/// Separator between a tool-call id and the `thoughtSignature` carried with it.
+///
+/// OpenAI's tool-call shape has nowhere to put Gemini's per-part signature, but
+/// Gemini rejects a tool result that does not echo it. The id is the one field a
+/// client sends back verbatim, so the signature rides along there and
+/// [`split_signature_from_id`] restores it on the next turn.
+const SIGNATURE_SEP: &str = "__ts__";
+
+fn encode_id_with_signature(id: &str, signature: Option<&str>) -> String {
+    match signature.filter(|s| !s.is_empty()) {
+        Some(sig) => format!("{id}{SIGNATURE_SEP}{sig}"),
+        None => id.to_string(),
+    }
+}
+
+/// Split `call_x__ts__<sig>` back into `(call_x, Some(sig))`.
+fn split_signature_from_id(id: &str) -> (String, Option<String>) {
+    match id.split_once(SIGNATURE_SEP) {
+        Some((call_id, sig)) if !sig.is_empty() => (call_id.to_string(), Some(sig.to_string())),
+        _ => (id.to_string(), None),
+    }
+}
+
+fn tool_call_from_part(part: &Value, fc: &Value, index: usize) -> openai::ToolCall {
+    // `thoughtSignature` sits beside `functionCall` on the same part, not inside
+    // it — read the part, not the call.
     let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let args = fc
         .get("args")
@@ -542,8 +584,12 @@ fn tool_call_from_function_call(fc: &Value, index: usize) -> openai::ToolCall {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("call_{index}"));
+    let signature = part
+        .get("thoughtSignature")
+        .or_else(|| fc.get("thoughtSignature"))
+        .and_then(Value::as_str);
     openai::ToolCall {
-        id,
+        id: encode_id_with_signature(&id, signature),
         call_type: "function".to_string(),
         function: openai::FunctionCall { name, arguments: args },
     }
@@ -602,6 +648,60 @@ fn usage_from(v: &Value) -> openai::Usage {
 mod tests {
     use super::*;
     use crate::models::openai::{Message, MessageContent, OpenAIRequest};
+
+    /// Gemini rejects a tool result whose `functionCall` part lacks the
+    /// `thoughtSignature` from the turn that produced it (400 INVALID_ARGUMENT).
+    /// OpenAI's wire format has no field for it, so it rides on the tool-call id
+    /// and must survive the round trip unchanged.
+    #[test]
+    fn thought_signature_round_trips_through_the_tool_call_id() {
+        let id = encode_id_with_signature("call_1", Some("EqsBCqgBAVj"));
+        assert_eq!(id, "call_1__ts__EqsBCqgBAVj");
+        assert_eq!(
+            split_signature_from_id(&id),
+            ("call_1".to_string(), Some("EqsBCqgBAVj".to_string()))
+        );
+
+        // No signature: the id is untouched, and splitting is a no-op.
+        assert_eq!(encode_id_with_signature("call_2", None), "call_2");
+        assert_eq!(split_signature_from_id("call_2"), ("call_2".to_string(), None));
+    }
+
+    /// The signature is emitted on the *part*, beside `functionCall`, and must be
+    /// read from there rather than from inside the call.
+    #[test]
+    fn signature_is_read_from_the_part_not_the_call() {
+        let v: Value = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"thoughtSignature":"SIG","functionCall":{"name":"f","args":{"a":1},"id":"call_9"}}]}}]}"#,
+        )
+        .unwrap();
+        let resp = from_gemini(&v, "m", "id", 0);
+        let call = &resp.choices[0].message.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.id, "call_9__ts__SIG");
+    }
+
+    /// Re-sending the assistant's tool call must put the signature back where
+    /// Gemini expects it.
+    #[test]
+    fn tool_call_turn_replays_the_signature() {
+        let req: OpenAIRequest = serde_json::from_value(serde_json::json!({
+            "model": "gemini-3-flash",
+            "messages": [{
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_9__ts__SIG",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": "{\"a\":1}"}
+                }]
+            }]
+        }))
+        .unwrap();
+        let body = to_gemini(&req, "proj", "req-1", ModelProfile::default());
+        let part = &body["request"]["contents"][0]["parts"][0];
+        assert_eq!(part["functionCall"]["id"], "call_9", "signature must not leak into the id");
+        assert_eq!(part["thoughtSignature"], "SIG", "signature must be replayed on the part");
+    }
 
     fn msg(role: &str, text: &str) -> Message {
         Message {

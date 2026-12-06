@@ -182,19 +182,35 @@ pub fn first_enabled() -> Option<AntigravityCredential> {
 /// Process-global Antigravity pool handle.
 ///
 /// Unlike the WorkBuddy pool (threaded through axum `Extension`s), the
-/// Antigravity pool is installed once at startup here and read from the
+/// Antigravity pool is installed here at startup and read from the
 /// `forward_request` branch. This keeps the
 /// [`crate::proxy::forward_request`] signature — and every existing handler and
 /// test that builds it — unchanged, while still letting the request path reach
 /// the pool. Set by both host binaries after constructing it.
-static POOL: std::sync::OnceLock<crate::antigravity::SharedAntigravityPool> =
-    std::sync::OnceLock::new();
+///
+/// A `RwLock`, not a `OnceLock`: the desktop re-runs its startup wiring when
+/// settings are hot-applied, and that second install must replace the pool.
+/// With `OnceLock` the first (often empty, because it ran before any account was
+/// added) snapshot won forever, so every later request reported "no usable
+/// account" while the credential file was plainly populated.
+static POOL: std::sync::RwLock<Option<crate::antigravity::SharedAntigravityPool>> =
+    std::sync::RwLock::new(None);
 
-/// Install the pool (idempotent; first call wins). Returns the pool.
+/// Install (or replace) the process-global pool. Returns the installed handle.
+///
+/// Idempotent in the useful direction: a later call *does* take effect, which is
+/// what a proxy restart or a hot-applied setting change needs.
 pub fn install_pool(
     pool: crate::antigravity::SharedAntigravityPool,
 ) -> crate::antigravity::SharedAntigravityPool {
-    let installed = POOL.get_or_init(|| pool).clone();
+    let installed = {
+        let mut slot = POOL.write().unwrap_or_else(|e| e.into_inner());
+        // Replace, do not `get_or_insert`: a restart rebuilt a *newer* pool from
+        // a credential file that may have gained accounts since the first
+        // install, so the newest handle is the one the request path must see.
+        *slot = Some(pool.clone());
+        pool
+    };
     if std::env::var_os("PROXY_ANTIGRAVITY_DEBUG").is_some() {
         eprintln!(
             "[ag] install_pool: store={} (data_dir env={:?})",
@@ -208,5 +224,5 @@ pub fn install_pool(
 /// The installed pool, if any. `None` before startup wiring (or in library-only
 /// tests that never install one).
 pub fn pool() -> Option<crate::antigravity::SharedAntigravityPool> {
-    POOL.get().cloned()
+    POOL.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
