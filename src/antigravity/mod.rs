@@ -21,16 +21,25 @@ mod project;
 mod refresh;
 mod store;
 mod types;
+pub mod catalog;
 
+pub use catalog::*;
 pub use oauth::*;
 pub use project::*;
 pub use refresh::*;
 pub use store::*;
 pub use types::*;
 
-/// Production Cloud Code gateway. Overridable for tests via
-/// `PROXY_ANTIGRAVITY_UPSTREAM` (same seam as Doubao's `PROXY_DOUBAO_UPSTREAM`).
-pub const DEFAULT_UPSTREAM: &str = "https://cloudcode-pa.googleapis.com";
+/// Cloud Code gateway used by the installed Antigravity client.
+///
+/// The client is launched with `--cloud_code_endpoint
+/// https://daily-cloudcode-pa.googleapis.com` (see its `language_server`
+/// argv), and the same OAuth token that gets `429 RESOURCE_EXHAUSTED` on
+/// `cloudcode-pa.googleapis.com` succeeds on this host. Both hosts advertise
+/// the same model catalog, so this is a routing difference, not an account
+/// quota exhaustion: the production endpoint's generation bucket is exhausted
+/// while the daily endpoint's is not. Override via `PROXY_ANTIGRAVITY_UPSTREAM`.
+pub const DEFAULT_UPSTREAM: &str = "https://daily-cloudcode-pa.googleapis.com";
 
 /// Google OAuth token endpoint.
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";

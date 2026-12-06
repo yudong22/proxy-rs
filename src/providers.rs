@@ -70,7 +70,7 @@ pub fn builtin_presets() -> Vec<ProviderPreset> {
             id: "antigravity".to_string(),
             name: "Antigravity (Google Cloud Code — 研究用小号)".to_string(),
             chat_completions_url:
-                "https://cloudcode-pa.googleapis.com/v1internal:generateContent".to_string(),
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent".to_string(),
             models_url: None,
             models_config_url: None,
             config_headers: BTreeMap::new(),

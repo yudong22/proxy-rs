@@ -1,0 +1,181 @@
+//! The Antigravity "generate a link, then fill in automatically" login.
+//!
+//! Pins the contract the console relies on: `start_login` mints a consent URL
+//! and parks its PKCE verifier under a state; `poll_login` reports `pending`
+//! until a code arrives, then exchanges it, resolves the project, stores the
+//! account and reports `success` — after which the row is in the store the pool
+//! reads.
+
+use axum::{body::Body, http::{Request, StatusCode}, response::IntoResponse, Router};
+use std::sync::{Arc, Mutex};
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn mock_router() -> Router {
+    let token_calls = Arc::new(Mutex::new(0usize));
+    Router::new()
+        .route(
+            "/token",
+            axum::routing::post(move |req: Request<Body>| {
+                let calls = token_calls.clone();
+                async move {
+                    let bytes = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap_or_default();
+                    let form = String::from_utf8_lossy(&bytes);
+                    assert!(form.contains("grant_type=authorization_code"), "form={form}");
+                    assert!(form.contains("code=test-code"), "form={form}");
+                    *calls.lock().unwrap() += 1;
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        r#"{"access_token":"ya29.mock","refresh_token":"1//mock","expires_in":3600}"#,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/userinfo",
+            axum::routing::get(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"email":"ag@example.com","sub":"sub-42"}"#,
+                )
+                    .into_response()
+            }),
+        )
+        .fallback(|req: Request<Body>| async move {
+            // loadCodeAssist is the only other call the exchange makes.
+            assert!(req.uri().path().contains("loadCodeAssist"), "unexpected {}", req.uri().path());
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                r#"{"cloudaicompanionProject":"proj-login"}"#,
+            )
+                .into_response()
+        })
+}
+
+#[tokio::test]
+async fn link_login_fills_the_account_in_when_the_code_arrives() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("proxy-rs-ag-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("PROXY_DATA_DIR", &dir);
+    proxy_rs::env::set_dotenv_override_for_tests(None);
+
+    let router = mock_router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{addr}");
+
+    std::env::set_var("PROXY_ANTIGRAVITY_AUTHORIZE_URL", "https://consent.test/auth");
+    std::env::set_var("PROXY_ANTIGRAVITY_TOKEN_URL", format!("{base}/token"));
+    std::env::set_var("PROXY_ANTIGRAVITY_USERINFO_URL", format!("{base}/userinfo"));
+    // A non-loopback redirect keeps the background listener out of this test.
+    std::env::set_var("PROXY_ANTIGRAVITY_REDIRECT_URI", "https://example.test/oauth-callback");
+    // `loadCodeAssist` goes through the gateway base, not the token endpoint.
+    std::env::set_var("PROXY_ANTIGRAVITY_UPSTREAM", &base);
+
+    let started = proxy_rs::antigravity::start_login(None, "测试号");
+    assert!(started.url.starts_with("https://consent.test/auth?"), "url={}", started.url);
+    assert!(started.url.contains("code_challenge_method=S256"));
+    assert!(!started.state.is_empty());
+
+    let client = reqwest::Client::new();
+    // No code yet: the poll must say so rather than fail.
+    let pending = proxy_rs::antigravity::poll_login(&client, &started.state, None).await;
+    assert!(matches!(pending, proxy_rs::antigravity::LoginPoll::Pending), "{pending:?}");
+
+    let done = proxy_rs::antigravity::poll_login(&client, &started.state, Some("test-code")).await;
+    match done {
+        proxy_rs::antigravity::LoginPoll::Success { email, label, .. } => {
+            assert_eq!(email, "ag@example.com");
+            assert_eq!(label, "测试号");
+        }
+        other => panic!("expected success, got {other:?}"),
+    }
+
+    let stored = proxy_rs::antigravity::load_credentials();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].email, "ag@example.com");
+    assert_eq!(stored[0].project_id, "proj-login");
+    assert_eq!(stored[0].refresh_token, "1//mock");
+
+    // A second poll must replay the cached outcome, never re-spend the code.
+    let again = proxy_rs::antigravity::poll_login(&client, &started.state, Some("test-code")).await;
+    assert!(matches!(again, proxy_rs::antigravity::LoginPoll::Success { .. }));
+
+    // An unknown state is a clear failure, not a silent pending.
+    let unknown = proxy_rs::antigravity::poll_login(&client, "no-such-state", Some("x")).await;
+    assert!(matches!(unknown, proxy_rs::antigravity::LoginPoll::Failed { .. }));
+
+    for k in [
+        "PROXY_ANTIGRAVITY_AUTHORIZE_URL",
+        "PROXY_ANTIGRAVITY_TOKEN_URL",
+        "PROXY_ANTIGRAVITY_USERINFO_URL",
+        "PROXY_ANTIGRAVITY_REDIRECT_URI",
+        "PROXY_ANTIGRAVITY_UPSTREAM",
+    ] {
+        std::env::remove_var(k);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The loopback listener must turn the browser's redirect into a stored account
+/// with no help from the console — that is what "自动回填" means.
+#[tokio::test]
+async fn loopback_callback_captures_the_code_and_finishes_the_login() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("proxy-rs-ag-cb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("PROXY_DATA_DIR", &dir);
+    proxy_rs::env::set_dotenv_override_for_tests(None);
+
+    let router = mock_router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{addr}");
+    std::env::set_var("PROXY_ANTIGRAVITY_AUTHORIZE_URL", "https://consent.test/auth");
+    std::env::set_var("PROXY_ANTIGRAVITY_TOKEN_URL", format!("{base}/token"));
+    std::env::set_var("PROXY_ANTIGRAVITY_USERINFO_URL", format!("{base}/userinfo"));
+    std::env::set_var("PROXY_ANTIGRAVITY_UPSTREAM", &base);
+
+    // Pick a free port for the loopback redirect, then close the probe listener.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let redirect = format!("http://127.0.0.1:{port}/oauth-callback");
+    std::env::set_var("PROXY_ANTIGRAVITY_REDIRECT_URI", &redirect);
+
+    let started = proxy_rs::antigravity::start_login(None, "回填号");
+    // Give the background listener a moment to bind.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let hit = reqwest::get(format!("{redirect}?state={}&code=test-code", started.state)).await;
+    // The listener answers the browser with a tiny "done" page.
+    assert!(hit.is_ok(), "listener did not answer: {:?}", hit.err());
+
+    let client = reqwest::Client::new();
+    // Poll without supplying a code: the listener's capture must drive it.
+    let done = proxy_rs::antigravity::poll_login(&client, &started.state, None).await;
+    assert!(
+        matches!(done, proxy_rs::antigravity::LoginPoll::Success { .. }),
+        "{done:?}"
+    );
+    assert_eq!(proxy_rs::antigravity::load_credentials().len(), 1);
+
+    for k in [
+        "PROXY_ANTIGRAVITY_AUTHORIZE_URL",
+        "PROXY_ANTIGRAVITY_TOKEN_URL",
+        "PROXY_ANTIGRAVITY_USERINFO_URL",
+        "PROXY_ANTIGRAVITY_UPSTREAM",
+        "PROXY_ANTIGRAVITY_REDIRECT_URI",
+    ] {
+        std::env::remove_var(k);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

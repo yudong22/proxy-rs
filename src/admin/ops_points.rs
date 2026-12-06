@@ -13,22 +13,29 @@ pub async fn refresh_all_points(
     // (a live probe), updating its last_error. That is Doubao's analogue of a
     // refresh: "is this login still usable?".
     let doubao = crate::channels::batch::refresh_doubao_accounts().await;
+    // Antigravity has no points either, but it exposes `remainingFraction`
+    // through `retrieveUserQuota` — refresh it in the same pool-wide pass so
+    // the button covers every identity provider consistently.
+    let ag = crate::antigravity::catalog::refresh_all_quotas(&state.client).await;
     state
         .logs
         .push(
             "INFO",
             format!(
-                "已刷新身份池积分: 共 {} 个（账号+密钥），{} 个读取成功；豆包账号 {} 个，{} 个可用",
+                "已刷新身份池积分: 共 {} 个（账号+密钥），{} 个读取成功；豆包账号 {} 个，{} 个可用；Antigravity {} 个，{} 个读取成功",
                 report.results.len(),
                 known,
                 doubao.total,
                 doubao.ok,
+                ag.total,
+                ag.ok,
             ),
         )
         .await;
     Ok(json!({
         "results": report.results,
         "doubao": { "total": doubao.total, "ok": doubao.ok },
+        "antigravity": { "total": ag.total, "ok": ag.ok, "details": ag.details },
         "current_identity": current_identity_summary(),
     }))
 }

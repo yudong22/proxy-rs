@@ -33,6 +33,8 @@ pub fn antigravity_credential_json(c: &AntigravityCredential) -> Value {
         "lastError": c.last_error,
         "hasProject": !c.project_id.trim().is_empty(),
         "needsRelogin": c.enabled && c.relogin_required_since_ms.is_some(),
+        "quotaRemaining": c.quota_remaining,
+        "quotaFetchedAtMs": c.quota_fetched_at_ms,
     })
 }
 
@@ -61,6 +63,28 @@ pub async fn add_antigravity_account(
         "projectId": cred.project_id,
         "project_error": if cred.project_id.trim().is_empty() { cred.last_error.clone() } else { String::new() },
     }))
+}
+
+/// Mint a Google consent URL the console can open/copy (step 1 of the login).
+pub fn start_antigravity_login(redirect_uri: Option<&str>, label: &str) -> Result<Value> {
+    let started = crate::antigravity::start_login(redirect_uri, label);
+    Ok(json!({
+        "ok": true,
+        "state": started.state,
+        "url": started.url,
+        "redirect_uri": started.redirect_uri,
+    }))
+}
+
+/// Poll a pending consent. `code` comes from the browser's redirect URL; when
+/// it is supplied the account is exchanged and stored here (auto-fill).
+pub async fn poll_antigravity_login(
+    client: &reqwest::Client,
+    state: &str,
+    code: Option<&str>,
+) -> Result<Value> {
+    let poll = crate::antigravity::poll_login(client, state, code).await;
+    Ok(serde_json::to_value(poll)?)
 }
 
 pub fn delete_antigravity_account(id: &str) -> Result<Value> {
@@ -95,4 +119,95 @@ pub async fn refresh_antigravity_account(client: &reqwest::Client, id: &str) -> 
         let _ = crate::antigravity::resolve_project(client, &mut cred).await;
     }
     Ok(antigravity_credential_json(&cred))
+}
+
+/// Fetch the live model list through a usable account, in the account pool.
+///
+/// Mirrors `ops_channels::fetch_models` for Doubao: prefer a live account, fall
+/// back to the curated static ladder so the picker is never empty. Every id is
+/// prefixed with `antigravity/` — the gateway routes on that prefix.
+pub async fn fetch_antigravity_models(client: &reqwest::Client) -> Result<Value> {
+    let mut cred = crate::antigravity::ordered()
+        .into_iter()
+        .find(|c| c.enabled && c.is_usable(crate::util::unix_millis()))
+        .or_else(crate::antigravity::first_enabled);
+    let mut from_live = false;
+    let mut models: Vec<Value> = Vec::new();
+    if let Some(c) = cred.as_mut() {
+        if c.needs_refresh(crate::util::unix_millis()) {
+            let _ = crate::antigravity::refresh_access_token(client, c).await;
+        }
+        if c.project_id.trim().is_empty() {
+            let _ = crate::antigravity::resolve_project(client, c).await;
+        }
+        if let Ok(live) = crate::antigravity::fetch_models(client, c).await {
+            from_live = !live.is_empty();
+            models = live
+                .into_iter()
+                .filter(|m| !m.disabled)
+                .map(|m| {
+                    json!({
+                        "id": format!("antigravity/{}", m.id),
+                        "name": m.display_name,
+                        "points_ratio": null,
+                        "quota_remaining": m.remaining_fraction,
+                    })
+                })
+                .collect();
+        }
+    }
+    if models.is_empty() {
+        models = crate::antigravity::model_ids()
+            .into_iter()
+            .map(|id| json!({"id": format!("antigravity/{id}"), "name": id}))
+            .collect();
+    }
+    Ok(json!({ "models": models, "source": if from_live { "live" } else { "builtin" } }))
+}
+
+/// Refresh quota for one account (the "刷新积分" button).
+pub async fn refresh_antigravity_quota(client: &reqwest::Client, id: &str) -> Result<Value> {
+    let mut cred = crate::antigravity::load_credentials()
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("账号不存在: {id}"))?;
+    if cred.needs_refresh(crate::util::unix_millis()) {
+        crate::antigravity::refresh_access_token(client, &mut cred)
+            .await
+            .map_err(|e| anyhow!("刷新令牌失败: {e}"))?;
+    }
+    let fraction = crate::antigravity::catalog::refresh_quota(client, &mut cred)
+        .await
+        .map_err(|e| anyhow!("刷新额度失败: {e}"))?;
+    Ok(json!({"ok": true, "remainingFraction": fraction, "row": antigravity_credential_json(&cred)}))
+}
+
+/// Refresh quota for every enabled account (the pool-wide "刷新全部积分").
+pub async fn refresh_all_antigravity_quotas(client: &reqwest::Client) -> Result<Value> {
+    let report = crate::antigravity::catalog::refresh_all_quotas(client).await;
+    Ok(json!({
+        "total": report.total,
+        "ok": report.ok,
+        "details": report.details,
+    }))
+}
+
+/// Antigravity models as `GuiModel`s for the DSH / Codex config writers.
+///
+/// Empty when no Antigravity account is configured, so a writer never offers
+/// ids this gateway cannot route. Ids carry the `antigravity/` prefix the
+/// forwarder routes on.
+pub async fn antigravity_gui_models() -> Vec<crate::providers::GuiModel> {
+    if crate::antigravity::load_credentials()
+        .iter()
+        .all(|c| !c.enabled)
+    {
+        return Vec::new();
+    }
+    let Ok(v) = fetch_antigravity_models(&reqwest::Client::new()).await else {
+        return Vec::new();
+    };
+    v.get("models")
+        .and_then(|m| serde_json::from_value::<Vec<crate::providers::GuiModel>>(m.clone()).ok())
+        .unwrap_or_default()
 }

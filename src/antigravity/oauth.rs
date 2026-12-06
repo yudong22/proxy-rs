@@ -6,10 +6,290 @@
 //! exchanged at Google's token endpoint for the access/refresh pair, the
 //! account identity is fetched from `userinfo`, and the Cloud Code project is
 //! resolved — producing a ready-to-store [`AntigravityCredential`].
+//!
+//! The console flow is the "generate a link, then fill in automatically" one:
+//! [`start_login`] mints a PKCE pair and parks it in a process-global table;
+//! the browser's `?code=…` redirect is what the UI polls for via
+//! [`poll_login`], which performs the exchange and stores the account.
 
 use super::AntigravityCredential;
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// One in-flight browser consent, keyed by its OAuth `state`.
+#[derive(Debug, Clone)]
+struct Pending {
+    verifier: String,
+    redirect_uri: String,
+    label: String,
+    outcome: Option<Result<AntigravityCredential, String>>,
+    /// The `code` the loopback listener captured from the browser redirect, or
+    /// one the console supplied by pasting the failed redirect URL.
+    code: Option<String>,
+    created_at_ms: i64,
+}
+
+/// Pending consents, process-global: the UI starts one, then polls it.
+fn pending() -> &'static Mutex<HashMap<String, Pending>> {
+    static PENDING: std::sync::OnceLock<Mutex<HashMap<String, Pending>>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A consent older than this is abandoned, so the table cannot grow forever.
+const PENDING_TTL_MS: i64 = 15 * 60 * 1000;
+
+/// Ports a running listener has claimed, so a second start in the same process
+/// does not try to bind one that is already taken by our own first listener.
+fn listening() -> &'static Mutex<std::collections::HashSet<u16>> {
+    static LISTENING: std::sync::OnceLock<Mutex<std::collections::HashSet<u16>>> =
+        std::sync::OnceLock::new();
+    LISTENING.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Bind the redirect URI's loopback port and park the `code` it receives.
+///
+/// Done on a background task: the browser hits this *after* the user consents,
+/// so nothing is blocked. A port that cannot be bound is not fatal — the
+/// console can still finish by pasting the redirect URL.
+fn spawn_callback_listener(redirect_uri: &str) {
+    let Some((port, path)) = loopback_target(redirect_uri) else {
+        return;
+    };
+    {
+        let mut taken = listening().lock().unwrap_or_else(|e| e.into_inner());
+        if !taken.insert(port) {
+            return; // already listening on this port
+        }
+    }
+    tokio::spawn(async move {
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await else {
+            if let Ok(mut taken) = listening().lock() {
+                taken.remove(&port);
+            }
+            return;
+        };
+        // Serve one redirect, then release the port: the consent is one-shot.
+        if let Ok((mut stream, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            if let Some(target) = request.split_whitespace().nth(1) {
+                if target.starts_with(&path) {
+                    capture_redirect(target);
+                }
+            }
+            let body = "<html><body style=\"font-family:system-ui;padding:3rem;text-align:center\">\
+                        <h2>✅ 授权完成</h2><p>可以关闭此页面，回到 Proxy RS 设置页。</p></body></html>";
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        }
+        if let Ok(mut taken) = listening().lock() {
+            taken.remove(&port);
+        }
+    });
+}
+
+/// `http://127.0.0.1:51121/oauth-callback` → `(51121, "/oauth-callback")`.
+fn loopback_target(redirect_uri: &str) -> Option<(u16, String)> {
+    let rest = redirect_uri
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| redirect_uri.strip_prefix("http://localhost:"))?;
+    let (port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    Some((port.parse().ok()?, path.to_string()))
+}
+
+/// Pull `state` + `code` out of a `GET /oauth-callback?…` request target.
+fn capture_redirect(target: &str) {
+    let Some(query) = target.split_once('?').map(|(_, q)| q) else {
+        return;
+    };
+    let mut state = String::new();
+    let mut code = String::new();
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let v = percent_decode(v);
+        match k {
+            "state" => state = v,
+            "code" => code = v,
+            _ => {}
+        }
+    }
+    if state.is_empty() || code.is_empty() {
+        return;
+    }
+    if let Ok(mut table) = pending().lock() {
+        if let Some(entry) = table.get_mut(&state) {
+            entry.code = Some(code);
+        }
+    }
+}
+
+/// Minimal `%XX` / `+` decoding — the redirect only ever carries URL-safe text.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// What the console needs to render the "open this link" step.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StartedLogin {
+    pub state: String,
+    pub url: String,
+    pub redirect_uri: String,
+}
+
+/// Mint a consent URL and remember its PKCE verifier under `state`.
+pub fn start_login(redirect_uri: Option<&str>, label: &str) -> StartedLogin {
+    let authorized = build_authorize_url(redirect_uri);
+    let now = crate::util::unix_millis();
+    let mut table = pending().lock().unwrap_or_else(|e| e.into_inner());
+    // Drop expired entries while we hold the lock; cheap and keeps the map small.
+    table.retain(|_, p| now - p.created_at_ms < PENDING_TTL_MS);
+    table.insert(
+        authorized.state.clone(),
+        Pending {
+            verifier: authorized.verifier.clone(),
+            redirect_uri: authorized.redirect_uri.clone(),
+            label: label.trim().to_string(),
+            outcome: None,
+            code: None,
+            created_at_ms: now,
+        },
+    );
+    drop(table);
+    // Capture the browser's redirect on the loopback port so the account fills
+    // itself in; if the port is taken the operator can still paste the URL.
+    spawn_callback_listener(&authorized.redirect_uri);
+    StartedLogin {
+        state: authorized.state,
+        url: authorized.url,
+        redirect_uri: authorized.redirect_uri,
+    }
+}
+
+/// Outcome of one poll.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LoginPoll {
+    /// Still waiting for the browser to come back with a code.
+    Pending,
+    /// The account was stored; the row carries what the console shows.
+    Success { email: String, id: String, label: String },
+    /// The exchange or project discovery failed.
+    Failed { error: String },
+}
+
+/// Hand the browser's `code` to a pending consent, then report its result.
+///
+/// Calling this with the same `state` twice is safe: the exchange runs once and
+/// the cached outcome is returned after that.
+pub async fn poll_login(
+    client: &reqwest::Client,
+    state: &str,
+    code: Option<&str>,
+) -> LoginPoll {
+    let (verifier, redirect_uri, label, done, captured) = {
+        let mut table = pending().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = table.get_mut(state) else {
+            return LoginPoll::Failed {
+                error: "登录会话不存在或已过期，请重新生成授权链接".to_string(),
+            };
+        };
+        (
+            entry.verifier.clone(),
+            entry.redirect_uri.clone(),
+            entry.label.clone(),
+            entry.outcome.clone(),
+            entry.code.clone(),
+        )
+    };
+
+    if let Some(outcome) = done {
+        return into_poll(outcome);
+    }
+    // Prefer a code the console pasted, else the one the loopback listener saw.
+    let code = code
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .or(captured);
+    let Some(code) = code else {
+        return LoginPoll::Pending;
+    };
+
+    let input = LoginInput::AuthCode {
+        code,
+        verifier,
+        redirect_uri,
+    };
+    // Run the exchange once, then remember it so a second poll (or a UI retry)
+    // does not replay a single-use authorization code.
+    let outcome = exchange_and_build(client, input, &label)
+        .await
+        .map_err(|e| e.to_string());
+    if let Ok(mut table) = pending().lock() {
+        if let Some(entry) = table.get_mut(state) {
+            entry.outcome = Some(outcome.clone());
+        }
+    }
+    into_poll(outcome)
+}
+
+fn into_poll(outcome: Result<AntigravityCredential, String>) -> LoginPoll {
+    match outcome {
+        Ok(c) => LoginPoll::Success {
+            email: c.email,
+            id: c.id,
+            label: c.label,
+        },
+        Err(error) => LoginPoll::Failed { error },
+    }
+}
 
 /// How the operator supplied the login.
 #[derive(Debug, Clone)]
@@ -229,6 +509,8 @@ pub async fn exchange_and_build(
         relogin_required_since_ms: None,
         created_at_ms: now,
         last_refresh_at_ms: Some(now),
+        quota_remaining: None,
+        quota_fetched_at_ms: None,
     };
 
     // Resolve the project now so the first request does not pay for it; a

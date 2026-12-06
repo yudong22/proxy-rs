@@ -52,6 +52,14 @@ pub struct AntigravityCredential {
     pub created_at_ms: i64,
     #[serde(default)]
     pub last_refresh_at_ms: Option<i64>,
+    /// Lowest `remainingFraction` from `retrieveUserQuota`, cached by the
+    /// account-pool quota refresh (the Antigravity analogue of WorkBuddy points
+    /// and Doubao's `quota_remaining`).
+    #[serde(default)]
+    pub quota_remaining: Option<f64>,
+    /// Epoch ms of the last successful quota read.
+    #[serde(default)]
+    pub quota_fetched_at_ms: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -140,7 +148,7 @@ impl crate::session_pool::PoolCredential for AntigravityCredential {
         AntigravityCredential::needs_refresh(self, now_ms)
     }
     fn points(&self) -> Option<f64> {
-        None
+        self.quota_remaining
     }
     fn set_cooldown(&mut self, until_ms: i64, message: &str) {
         self.cooldown_until_ms = Some(until_ms);
