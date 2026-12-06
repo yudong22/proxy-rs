@@ -14,7 +14,8 @@
 
 来源：[ANTIGRAVITY_API_SPEC.md](https://github.com/NoeFabris/opencode-antigravity-auth/blob/v1.6.0-beta.0/docs/ANTIGRAVITY_API_SPEC.md)（2025-12-13，Direct API Testing 验证）
 
-- **网关**：`https://cloudcode-pa.googleapis.com`（生产）；sandbox 为 `daily-cloudcode-pa.sandbox.googleapis.com`。
+- **网关**：`https://cloudcode-pa.googleapis.com`（生产）；本机客户端实际用
+  `https://daily-cloudcode-pa.googleapis.com`（daily，见 §12；旧文档写的 `daily-cloudcode-pa.sandbox.googleapis.com` 是笔误）。
 - **动作（非 OpenAI 路径）**：
   - 非流式：`POST /v1internal:generateContent`
   - 流式：`POST /v1internal:streamGenerateContent?alt=sse`
@@ -449,3 +450,91 @@ curl -X POST 'https://cloudcode-pa.googleapis.com/v1internal:streamGenerateConte
 - [ ] 动态 `fetchAvailableModels` 替换静态清单；bundle 打包 Antigravity 凭据；图片/生图。
 
 > 注：三条下游链路（OpenAI Chat / Anthropic Messages / Responses）已用 mock Gemini 上游端到端验证通过（`tests/antigravity_routing.rs` 5 用例），全套 22 个测试二进制全绿。剩余阻塞仅为**上游额度/通道**问题。
+
+---
+
+## 12. 已解决：429 的真正原因是网关 host，不是 AICode 通道
+
+2026-12-05 在本机做了控制变量实验（同一账号 / 同一 token / 同一 model / 同一 headers，
+只改 host），结论明确，**§11 的推断需要修正**。
+
+### 12.1 证据
+
+本机正在运行的官方客户端命令行（`ps aux | grep language_server`）：
+
+```
+--override_ide_version 2.38.0 \
+--api_server_url https://generativelanguage.googleapis.com \
+--cloud_code_endpoint https://daily-cloudcode-pa.googleapis.com   <-- 关键
+```
+
+即 **客户端实际走 `daily-cloudcode-pa.googleapis.com`（daily/sandbox），
+我们代码硬编码的是 `cloudcode-pa.googleapis.com`（production）**。
+
+受控实验（`fetchAvailableModels` / `generateContent` / `streamGenerateContent`，
+同一 token、同一 project `aicode-consumers`、UA `antigravity/2.38.0`）：
+
+| host | `fetchAvailableModels` / `retrieveUserQuota` | `generateContent`（gemini-3-flash / -hydrogen-sonar / 2.5-flash / tab_*） |
+|---|---|---|
+| `cloudcode-pa.googleapis.com`（旧默认） | 200 | **429 `RESOURCE_EXHAUSTED`**（所有模型） |
+| `daily-cloudcode-pa.googleapis.com`（客户端实际用的） | 200 | **200**，返回真实 `candidates[]`（含 thought/签名），流式 SSE 也 200 |
+
+- 两边 `fetchAvailableModels` 的模型清单**完全相同**（13 个 id，含 9 个可用档），
+  不是模型/清单差异。`retrieveUserQuota` 显示生产端额度仍有 ~99%，
+  所以 429 也不是"账号钱包被客户端花光"。
+- Header 最小化实验：daily host 上仅 `Authorization + Content-Type + User-Agent`
+  即可 200；缺 User-Agent 则 403 "no valid license"。`X-Goog-Api-Client` /
+  `Client-Metadata` **不是必需**，补不补都能出字 —— 所以 §11.2 的"指纹卡额度"不成立。
+- 二进制里确实有 `USE_AICODE` / `CCPA routed this account to AICode` /
+  `PredictionService/FetchQuotaStatus` / `ClaimBankedQuotaReset`，
+  那是客户端的**影子评估与配额管理路径**（`runAICodeFetchLicensesShadowEval`、
+  `shadowModeAICodeFetchQuotaStatus`、`[AICode Parity Eval]`），
+  并非生成请求走的通道；生成请求仍走 `v1internal:generateContent`。
+
+### 12.2 修复
+
+- `src/antigravity/mod.rs`: `DEFAULT_UPSTREAM` 改为
+  `https://daily-cloudcode-pa.googleapis.com`，保留 `PROXY_ANTIGRAVITY_UPSTREAM` 覆盖口。
+- `src/providers.rs`: antigravity provider preset URL 同步。
+- 验证：
+  - `tests/antigravity_routing.rs` 5 用例全绿（mock 上游，确认转换/路由未回归）；
+  - 新增 `tests/live_antigravity_smoke.rs`（`#[ignore]`，需显式 `--ignored` 运行），
+    用真实凭据走代理自身的 `channels::antigravity::generate()`：
+    `using sunboke22@gmail.com upstream=https://daily-cloudcode-pa.googleapis.com` → `OK response: PONG`。
+  - 全套 `cargo test` 全绿。
+
+### 12.3 复跑命令
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --test antigravity_routing           # 回归
+cargo test --test live_antigravity_smoke -- --ignored --nocapture   # 真实账号冒烟（会消耗少量额度）
+cd /Users/denis/Sites/proxy-rs && cargo run      # 启动代理后用 antigravity/<model> 前缀请求
+```
+
+> 经验：遇到"客户端能用、脚本 429"时，**先比对客户端 argv 里的 endpoint 与代码里的 host**，
+> 再谈通道/指纹/额度分摊。这次根因就在最基础的 host 选择上。
+
+---
+
+## 13. 账号池一致性：获取模型 + 刷新额度（2026-12-06）
+
+Antigravity 已并入账号池的统一操作，跟 WorkBuddy / 豆包一致：
+
+- **获取模型**：`ag_fetch_models` RPC 用池里第一个可用账号的 OAuth token + project
+  调 `v1internal:fetchAvailableModels`，把可用模型以 `antigravity/<id>` 前缀返回（点击即复制），
+  无可用账号时回退到静态清单。与豆包的 `channels_fetch_models` 同一模式。
+- **刷新额度（积分）**：Antigravity 没有货币积分，用 `retrieveUserQuota` 的
+  `remainingFraction` 作为等价物。每条 Antigravity 账号新增「刷新积分」按钮
+  （`ag_refresh_quota`，单账号）与「刷新全部额度」按钮（`ag_refresh_quotas_all`）；
+  同时 `wb_refresh_points`（刷新全部积分）也会带上 Antigravity 一轮。
+  结果写回凭据的 `quotaRemaining` / `quotaFetchedAtMs` 并在列表显示百分比 chip。
+- **池内 points**：`AntigravityCredential` 实现 `PoolCredential::points()` 返回缓存的
+  `quota_remaining`，与 WorkBuddy 的 points / 豆包的 quota 同语义。
+
+实现：`src/antigravity/catalog.rs`（纯 I/O + 解析）、`src/admin/ops_antigravity.rs`、
+`src/admin_rpc.rs`、`src/admin/ops_points.rs`、`ui/src/views/settings/antigravity.js`。
+
+验证：`tests/antigravity_catalog.rs`（mock 上游，断言 token / 端点 / 落库）全绿；
+live 检查 `cargo test --test live_antigravity_pool -- --ignored --nocapture` →
+`source="live" models=11`、`quota=97.6%`、`all: 1/1 ok`；全套 `cargo test` 全绿。
