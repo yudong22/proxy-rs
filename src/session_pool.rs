@@ -63,6 +63,12 @@ pub trait PoolCredential: Clone + Send + Sync + 'static {
     fn set_cooldown(&mut self, until_ms: i64, message: &str);
     /// Clear cooldown + last-error (manual re-enable / successful refresh).
     fn clear_cooldown(&mut self);
+    /// The cooldown deadline, if one is set (`None` = not benched).
+    fn cooldown_until_ms(&self) -> Option<i64>;
+    /// Copy a still-active cooldown from the previous in-memory entry onto this
+    /// freshly-loaded one, so a reload does not un-bench an account the upstream
+    /// just rate-limited.
+    fn inherit_cooldown_from(&mut self, previous: &Self);
 }
 
 impl PoolCredential for WorkBuddyCredential {
@@ -91,6 +97,13 @@ impl PoolCredential for WorkBuddyCredential {
     fn clear_cooldown(&mut self) {
         self.cooldown_until_ms = None;
         self.last_error.clear();
+    }
+    fn cooldown_until_ms(&self) -> Option<i64> {
+        self.cooldown_until_ms
+    }
+    fn inherit_cooldown_from(&mut self, previous: &Self) {
+        self.cooldown_until_ms = previous.cooldown_until_ms;
+        self.last_error = previous.last_error.clone();
     }
 }
 
@@ -472,6 +485,28 @@ impl<C: PoolCredential> CredentialPool<C> {
                 .map(|c| c.id().to_string())
                 .collect()
         };
+        // Carry still-active cooldowns across the reload. They are set by the
+        // request path (429/5xx) and live only in memory, so replacing the list
+        // wholesale would silently un-bench an account the upstream just told us
+        // to back off from — the next request would hit the same 429.
+        let now = crate::util::unix_millis();
+        let mut credentials = credentials;
+        {
+            let old = self.entries.read().await;
+            for c in credentials.iter_mut() {
+                if let Some(prev) = old
+                    .iter()
+                    .find(|o| o.id() == c.id())
+                    .filter(|o| {
+                        o.cooldown_until_ms()
+                            .map(|until| now < until)
+                            .unwrap_or(false)
+                    })
+                {
+                    c.inherit_cooldown_from(prev);
+                }
+            }
+        }
         *self.entries.write().await = credentials;
         self.switched.write().await.retain(|_, s| {
             present.contains(&s.credential_id) && !reenabled.contains(&s.credential_id)

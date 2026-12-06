@@ -213,3 +213,54 @@ async fn reinstalling_the_pool_replaces_the_previous_snapshot() {
     let live = ag::pool().expect("pool installed");
     assert_eq!(live.pick("s").await.map(|c| c.id).as_deref(), Some("ag-reinstall"));
 }
+
+/// A reload must not un-bench an account the upstream just rate-limited.
+///
+/// The request path now re-syncs the pool from the credential file on every
+/// call. Cooldowns live only in memory (they are not written to that file), so
+/// a wholesale replace would silently clear them and the next request would hit
+/// the same 429 again.
+#[tokio::test]
+async fn reload_preserves_an_active_cooldown() {
+    use proxy_rs::antigravity::AntigravityCredential;
+    use proxy_rs::session_pool::CredentialPool;
+
+    let cred = AntigravityCredential {
+        id: "ag-cool".into(),
+        access_token: "ya29.x".into(),
+        refresh_token: "1//x".into(),
+        expires_at_ms: Some(proxy_rs::util::unix_millis() + 3_600_000),
+        project_id: "p".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let pool = CredentialPool::new(vec![cred.clone()]);
+    pool.mark_limited("ag-cool", 60_000).await;
+    assert!(pool.pick("s").await.is_none(), "cooled account must not be picked");
+
+    // The store on disk still looks perfectly healthy — that is exactly why the
+    // in-memory cooldown has to survive the reload.
+    pool.reload(vec![cred]).await;
+    assert!(
+        pool.pick("s").await.is_none(),
+        "reload cleared the cooldown and would re-hit the 429"
+    );
+
+    // Once it lapses, the same reload path must bring the account back.
+    pool.reload(vec![AntigravityCredential {
+        id: "ag-cool".into(),
+        cooldown_until_ms: None,
+        last_error: String::new(),
+        ..AntigravityCredential {
+            id: "ag-cool".into(),
+            access_token: "ya29.x".into(),
+            refresh_token: "1//x".into(),
+            expires_at_ms: Some(proxy_rs::util::unix_millis() + 3_600_000),
+            project_id: "p".into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }])
+    .await;
+    assert!(pool.pick("s").await.is_none(), "still within the original cooldown window");
+}

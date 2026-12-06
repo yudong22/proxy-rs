@@ -21,6 +21,14 @@ use crate::channels::antigravity::AgError;
 /// Number of distinct account attempts before giving up.
 const MAX_ACCOUNT_ATTEMPTS: usize = 3;
 
+/// How long to wait before retrying the *same* account after a transient
+/// upstream rate-limit response, when no other account can take the request.
+const TRANSIENT_RETRY_BACKOFF_MS: i64 = 1_500;
+
+/// Cap on those in-place retries, so a genuinely exhausted account still fails
+/// promptly instead of hanging the caller.
+const MAX_TRANSIENT_RETRIES: usize = 2;
+
 /// Forward an Antigravity request, translating to/from the Gemini wire format.
 ///
 /// `openai_req.model` already has any `antigravity/` prefix stripped by the
@@ -42,6 +50,19 @@ pub(crate) async fn forward_antigravity_request(
     overrides: std::sync::Arc<std::sync::Mutex<OverrideTrace>>,
     pool: crate::antigravity::SharedAntigravityPool,
 ) -> ProxyResult<Response> {
+    // Re-sync from the credential file before choosing an account.
+    //
+    // The pool is installed at startup, but accounts are added or re-enabled
+    // from the console afterwards, and the desktop's "restart proxy" path only
+    // rebinds the listener — it never re-installs the pool. Without this, a
+    // running gateway served a snapshot taken at launch: a freshly added account
+    // was invisible, and one disabled in the UI kept being used.
+    //
+    // Cheap in the common case: the reload compares the parsed store with the
+    // in-memory entries and keeps the existing ones (so in-memory cooldowns are
+    // preserved) unless the file actually changed.
+    pool.reload_from_store().await;
+
     let enabled = pool.is_enabled().await;
     let mut last_err: Option<ProxyError> = None;
 
@@ -89,6 +110,9 @@ pub(crate) async fn forward_antigravity_request(
         }
 
         let mut refreshed_once = false;
+        // In-place retries after a transient upstream rate-limit, bounded by
+        // MAX_TRANSIENT_RETRIES and reset per request.
+        let mut transient_retries = 0usize;
         loop {
             if streaming {
                 match dispatch_stream(&client, &cred, &openai_req, &config, &gui_logs, &tag, &session).await {
@@ -111,7 +135,7 @@ pub(crate) async fn forward_antigravity_request(
                     Err((err, before_body)) => {
                         // Before any byte was sent we can still renew/switch.
                         if before_body {
-                            if let Some(action) = classify(&err, &mut refreshed_once, &cred, &pool, &client, &gui_logs, &tag).await {
+                            if let Some(action) = classify(&err, &mut refreshed_once, &mut transient_retries, &cred, &pool, &client, &gui_logs, &tag).await {
                                 match action {
                                     Action::RetrySame(c) => {
                                         cred = *c;
@@ -148,7 +172,7 @@ pub(crate) async fn forward_antigravity_request(
                         .await;
                     }
                     Err(err) => {
-                        if let Some(action) = classify(&err, &mut refreshed_once, &cred, &pool, &client, &gui_logs, &tag).await {
+                        if let Some(action) = classify(&err, &mut refreshed_once, &mut transient_retries, &cred, &pool, &client, &gui_logs, &tag).await {
                             match action {
                                 Action::RetrySame(c) => {
                                     cred = *c;
@@ -239,6 +263,7 @@ enum Action {
 async fn classify(
     err: &AgError,
     refreshed_once: &mut bool,
+    transient_retries: &mut usize,
     cred: &AntigravityCredential,
     pool: &crate::antigravity::SharedAntigravityPool,
     client: &reqwest::Client,
@@ -263,8 +288,68 @@ async fn classify(
         return Some(Action::Fail(proxy_error(err.clone())));
     }
 
+    // A transport failure (TLS reset, connect error, read abort) says nothing
+    // about the account. Retrying briefly is right; benching the credential is
+    // not — and doing so was how one network blip turned into a minute of
+    // "no usable account" for every subsequent request.
+    if err.transport {
+        if *transient_retries < MAX_TRANSIENT_RETRIES {
+            *transient_retries += 1;
+            gui_logs
+                .push(
+                    "WARN",
+                    format!(
+                        "Antigravity 网络抖动，重试 id={} ({}) {}",
+                        cred.id, err, tag
+                    ),
+                )
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(
+                TRANSIENT_RETRY_BACKOFF_MS as u64,
+            ))
+            .await;
+            return Some(Action::RetrySame(Box::new(cred.clone())));
+        }
+        // Retries exhausted: report the transport error as-is, and leave the
+        // account alone so the next request can still use it.
+        return Some(Action::Fail(proxy_error(err.clone())));
+    }
+
     if err.is_retryable() || err.is_auth() {
-        // Quota / rate / 5xx / persistent auth: cool this account and switch.
+        // A burst 429 from the gateway is often transient (it is not an account
+        // quota event: `retrieveUserQuota` keeps reporting ~full). Cooling the
+        // account for a full minute turned one blip into a minute of "no usable
+        // account" for every later request, so:
+        //
+        //   · with another healthy account available, cooldown + switch as before;
+        //   · with only this one, back off briefly and retry it instead of
+        //     benching the pool's only member.
+        let others_usable = pool
+            .snapshot()
+            .await
+            .iter()
+            .any(|c| c.id != cred.id && c.is_usable(crate::util::unix_millis()));
+        if !others_usable {
+            let wait = err
+                .retry_after_ms
+                .filter(|ms| *ms > 0)
+                .unwrap_or(TRANSIENT_RETRY_BACKOFF_MS);
+            // Only a short, bounded wait: the caller is waiting on this request.
+            if wait <= TRANSIENT_RETRY_BACKOFF_MS && *transient_retries < MAX_TRANSIENT_RETRIES {
+                *transient_retries += 1;
+                gui_logs
+                    .push(
+                        "WARN",
+                        format!(
+                            "Antigravity 上游短暂限流，{}ms 后重试同一账号 id={} ({}) {}",
+                            wait, cred.id, err, tag
+                        ),
+                    )
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+                return Some(Action::RetrySame(Box::new(cred.clone())));
+            }
+        }
         let cooldown = err
             .retry_after_ms
             .filter(|ms| *ms > 0)

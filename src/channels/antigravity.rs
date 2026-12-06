@@ -29,6 +29,10 @@ pub struct AgError {
     pub message: String,
     /// Server-suggested retry delay in ms, parsed from `details[].retryDelay`.
     pub retry_after_ms: Option<i64>,
+    /// The request never got an HTTP response (DNS, TLS handshake, connection
+    /// reset, timeout). This is a network blip, **not** a statement about the
+    /// account, so it must not bench the account the way a real 429 does.
+    pub transport: bool,
 }
 
 impl std::fmt::Display for AgError {
@@ -44,6 +48,17 @@ impl std::fmt::Display for AgError {
 impl std::error::Error for AgError {}
 
 impl AgError {
+    /// Build the "we never reached the upstream" error.
+    fn transport_failure(message: String) -> Self {
+        AgError {
+            status: 502,
+            status_str: String::new(),
+            message,
+            retry_after_ms: None,
+            transport: true,
+        }
+    }
+
     /// Whether this is a quota/rate-limit class error worth a cooldown + switch.
     pub fn is_quota(&self) -> bool {
         self.includes_quota() || self.status == 429
@@ -99,6 +114,7 @@ fn parse_error(status: u16, body: &str) -> AgError {    let v: Value = serde_jso
         status_str,
         message,
         retry_after_ms,
+        transport: false,
     }
 }
 
@@ -142,6 +158,7 @@ fn version_gate_error(text: &str) -> Option<AgError> {
                 crate::antigravity::client_user_agent()
             ),
             retry_after_ms: None,
+            transport: false,
         })
     } else {
         None
@@ -168,12 +185,7 @@ pub async fn generate(
         .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
-        .map_err(|e| AgError {
-            status: 502,
-            status_str: String::new(),
-            message: format!("请求失败: {e}"),
-            retry_after_ms: None,
-        })?;
+        .map_err(|e| AgError::transport_failure(format!("请求失败: {e}")))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -184,6 +196,7 @@ pub async fn generate(
         status_str: String::new(),
         message: format!("响应非 JSON: {e}"),
         retry_after_ms: None,
+        transport: false,
     })?;
     // Unwrap `{response: …}` if present.
     let inner = v.get("response").cloned().unwrap_or(v);
@@ -237,8 +250,7 @@ pub fn stream(
         {
             Ok(r) => r,
             Err(e) => {
-                yield Err(AgError { status: 502, status_str: String::new(),
-                    message: format!("请求失败: {e}"), retry_after_ms: None });
+                yield Err(AgError::transport_failure(format!("请求失败: {e}")));
                 return;
             }
         };
@@ -295,8 +307,7 @@ fn bridge_gemini_sse(
             let bytes = match item {
                 Ok(b) => b,
                 Err(e) => {
-                    yield Err(AgError { status: 502, status_str: String::new(),
-                        message: format!("读取上游失败: {e}"), retry_after_ms: None });
+                    yield Err(AgError::transport_failure(format!("读取上游失败: {e}")));
                     return;
                 }
             };
@@ -319,7 +330,8 @@ fn bridge_gemini_sse(
             }
             if buffer.len() > 1024 * 1024 {
                 yield Err(AgError { status: 502, status_str: String::new(),
-                    message: "上游 SSE 帧过长（未终止）".to_string(), retry_after_ms: None });
+                    message: "上游 SSE 帧过长（未终止）".to_string(), retry_after_ms: None,
+                    transport: false });
                 return;
             }
             while let Some(pos) = buffer.find("\n\n") {

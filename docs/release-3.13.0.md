@@ -94,3 +94,26 @@ turn2 answer = "The current weather in Beijing is sunny with a temperature of 3�
 `install_pool` 用 `OnceLock`，注释写着"每次代理重启重读"，但 `OnceLock` 是**首次调用后永久忽略**。桌面端热应用设置会再调一次，新池被静默丢弃，于是运行中的进程一直持有启动时的空快照——表现就是"凭据文件明明是好的，却报没有可用账号"。改用 `RwLock` 实现真正的替换，并补回归用例。
 
 对应测试：`tests/live_antigravity_tools.rs`（3 个 live 用例：非流式、流式、往返）、`bridge_understands_crlf_framing`、`thought_signature_round_trips_through_the_tool_call_id`、`signature_is_read_from_the_part_not_the_call`、`tool_call_turn_replays_the_signature`、`reinstalling_the_pool_replaces_the_previous_snapshot`。
+
+### 7.5 单次网络抖动被当成账号限流，一分钟内持续 502
+
+发版后实测仍偶尔 502，日志呈现固定形状：**先一次真实 502，随后所有请求都变成"没有可用账号"**。
+
+根因有三层，叠在一起：
+
+1. **传输失败被标成 429 类错误**。TLS 抖动/连接重置在 `channels/antigravity.rs` 里被构造成 `status=502`，而 `is_retryable()` 对 `5xx` 返回 true，于是走进 `mark_limited`——把一个**网络问题**记成**账号问题**，冷却 60 秒。
+2. **池里只有一个账号**。冷却后就真的没有可用账号，后续请求立刻失败，且错误信息被换成"可能全部处于冷却中"，掩盖了真正的网络原因。
+3. **池装载后不重读**。桌面端"重启代理"只重绑监听端口，不重装池；而 `reload` 又会整体替换 entries（冷却只存在内存里），两边都让状态错位。
+
+修复：
+- `AgError` 增加 `transport` 标记，传输失败**永远不冷却账号**，只做两次 1.5s 的短重试，然后如实报错。
+- 只有**真的还有别的可用账号**时才"冷却 + 换号"；唯一账号走原地短退避，不把自己踢下线。
+- 请求前从凭据文件重读池（新增账号立刻生效），且 **reload 保留仍在生效的冷却**，不会被下一次请求悄悄解冻。
+
+实测（重建并重启 app 后，经 127.0.0.1:3457 真实调用）：
+
+```
+非流式 ×4 : 200 200 200 200  →  content="PONG"
+流式      : delta.content="1, 2, 3, 4, 5"  finish_reason=stop
+工具调用  : finish_reason=tool_calls, id 内嵌签名
+```

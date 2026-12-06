@@ -158,6 +158,13 @@ impl crate::session_pool::PoolCredential for AntigravityCredential {
         self.cooldown_until_ms = None;
         self.last_error.clear();
     }
+    fn cooldown_until_ms(&self) -> Option<i64> {
+        self.cooldown_until_ms
+    }
+    fn inherit_cooldown_from(&mut self, previous: &Self) {
+        self.cooldown_until_ms = previous.cooldown_until_ms;
+        self.last_error = previous.last_error.clone();
+    }
 }
 
 /// Antigravity-specific pool helpers: reloading from its own store.
