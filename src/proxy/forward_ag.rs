@@ -316,49 +316,55 @@ async fn classify(
     }
 
     if err.is_retryable() || err.is_auth() {
-        // A burst 429 from the gateway is often transient (it is not an account
-        // quota event: `retrieveUserQuota` keeps reporting ~full). Cooling the
-        // account for a full minute turned one blip into a minute of "no usable
-        // account" for every later request, so:
+        // A 429 from this gateway is a **burst** rate-limit, not an exhausted
+        // wallet: `retrieveUserQuota` keeps reporting ~full, and the very same
+        // account succeeds seconds later (observed: `ok 2296ms` at 10:30:34,
+        // then 429 at 10:30:37). Benching the account for a minute on each blip
+        // was therefore backwards — it turned a 2-second hiccup into a minute of
+        // failures, and because the pool held one account, into "no usable
+        // account" for every request that followed.
         //
-        //   · with another healthy account available, cooldown + switch as before;
-        //   · with only this one, back off briefly and retry it instead of
-        //     benching the pool's only member.
+        // So: retry the same account with backoff first. Only when the retries
+        // are spent — or when another account is available to take over — do we
+        // park this one.
         let others_usable = pool
             .snapshot()
             .await
             .iter()
             .any(|c| c.id != cred.id && c.is_usable(crate::util::unix_millis()));
-        if !others_usable {
+        if !others_usable && *transient_retries < MAX_TRANSIENT_RETRIES {
+            *transient_retries += 1;
             let wait = err
                 .retry_after_ms
                 .filter(|ms| *ms > 0)
                 .unwrap_or(TRANSIENT_RETRY_BACKOFF_MS);
-            // Only a short, bounded wait: the caller is waiting on this request.
-            if wait <= TRANSIENT_RETRY_BACKOFF_MS && *transient_retries < MAX_TRANSIENT_RETRIES {
-                *transient_retries += 1;
-                gui_logs
-                    .push(
-                        "WARN",
-                        format!(
-                            "Antigravity 上游短暂限流，{}ms 后重试同一账号 id={} ({}) {}",
-                            wait, cred.id, err, tag
-                        ),
-                    )
-                    .await;
-                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
-                return Some(Action::RetrySame(Box::new(cred.clone())));
-            }
+            gui_logs
+                .push(
+                    "WARN",
+                    format!(
+                        "Antigravity 上游限流，{}ms 后重试同一账号 id={} ({}) {}",
+                        wait, cred.id, err, tag
+                    ),
+                )
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+            return Some(Action::RetrySame(Box::new(cred.clone())));
         }
-        let cooldown = err
-            .retry_after_ms
-            .filter(|ms| *ms > 0)
-            .unwrap_or(60_000);
-        pool.mark_limited(&cred.id, cooldown).await;
-        gui_logs
-            .push("WARN", format!("Antigravity 换号：{} ({}) {}", cred.id, err, tag))
-            .await;
-        return Some(Action::NextAccount);
+        // Give up for this request. Park the account only when that cannot make
+        // things worse — i.e. when something else can serve. A single-account
+        // pool stays usable, so the client's own retry can succeed.
+        if others_usable {
+            let cooldown = err
+                .retry_after_ms
+                .filter(|ms| *ms > 0)
+                .unwrap_or(60_000);
+            pool.mark_limited(&cred.id, cooldown).await;
+            gui_logs
+                .push("WARN", format!("Antigravity 换号：{} ({}) {}", cred.id, err, tag))
+                .await;
+            return Some(Action::NextAccount);
+        }
+        return Some(Action::Fail(proxy_error(err.clone())));
     }
 
     None

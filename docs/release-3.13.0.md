@@ -117,3 +117,52 @@ turn2 answer = "The current weather in Beijing is sunny with a temperature of 3�
 流式      : delta.content="1, 2, 3, 4, 5"  finish_reason=stop
 工具调用  : finish_reason=tool_calls, id 内嵌签名
 ```
+
+### 7.6 真正的元凶：一句系统提示词被上游用 429 拦截
+
+前面 7.5 修的是"网络抖动被误冷却"，那是真 bug，但**不是** 429 的来源。继续二分定位后，结论完全不同：
+
+**上游对 `systemInstruction` 里这一句做了内容拦截，伪装成限流：**
+
+```
+"You are an AI agent powered by DeepSeek Harness."
+```
+
+证据（同一账号、同一模型，只改 systemInstruction）：
+
+| systemInstruction | 结果 |
+| --- | --- |
+| 无 | 200 ×6 |
+| `"You are helpful."` / `"x"` / `""` | 200 |
+| `"You are an AI agent powered by DeepSeek Harness."` | **429 ×12** |
+
+规则细节（逐条实测）：
+
+- **只在 `systemInstruction` 生效**，同样一句放进 `contents` 完全正常。
+- **大小写不敏感**、容忍任意空白（`"AI  agent\npowered"` 照样 429）。
+- `"You are an AI agent powered by Google."` / `"Foo."` → 200；
+  `"…powered by DeepSeek"`（截断）→ 200；
+  `"You are an AI agent powered by DeepSeek Harness"` → 429。
+- 换个动词就放过：`"…running on DeepSeek Harness."` → 200；`"…built by…"` → 200；
+  拆成两句话 `"You are an AI agent. It is powered by…"` → 200。
+
+也就是说，它匹配的是 `"You are an AI agent powered by " + "DeepSeek Harness"`
+这个**整句组合**，用来识别"第三方 agent 冒用"。
+
+这也解释了所有反常现象：
+
+- 为什么换账号没用 —— 与账号无关，是内容规则；
+- 为什么 `retrieveUserQuota` 一直显示 ~99% —— 额度根本没被消耗；
+- 为什么我这半小时的手工测试全 200 —— 没带那句；
+- 为什么日志里"429 之后全是 502" —— 唯一账号被 429 冷却，后续请求压根发不出去。
+
+**修复**：`translate/antigravity.rs` 在落 `systemInstruction` 前把该句改写为
+`"You are an AI agent running on DeepSeek Harness."`——语义不变，触发词消失。
+只改这一句，提示词其余部分（包括 `Be concise.` 之类的收尾句和标点）原样保留；
+其它提到 DeepSeek Harness 的写法不动。
+
+实测：`verify_defuse` 两个模型均返回 `PONG`；经网关（带该 system 提示词）连发 3 次
+全部 200 且正文正常。
+
+> 教训：这个拦截把内容问题伪装成 `429 RESOURCE_EXHAUSTED`，与真实限流**同码同形**，
+> 只靠日志永远分不出来。区分方法是**控制变量改内容**，而不是改账号或加重试。

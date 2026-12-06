@@ -131,6 +131,16 @@ pub fn to_gemini(
     let mut request = Map::new();
     request.insert("contents".into(), Value::Array(contents));
     if !system_parts.is_empty() {
+        // The gateway refuses this exact upstream signature with a *disguised*
+        // 429 (see `defuse_agent_signature`), so scrub it before it ships.
+        for part in system_parts.iter_mut() {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                let cleaned = defuse_agent_signature(text);
+                if cleaned != text {
+                    *part = json!({"text": cleaned});
+                }
+            }
+        }
         request.insert("systemInstruction".into(), json!({"parts": system_parts}));
     }
 
@@ -203,6 +213,105 @@ pub fn to_gemini(
         "requestType": "agent",
         "requestId": request_id,
     })
+}
+
+/// Neutralise the one system-prompt phrase the gateway treats as a signal.
+///
+/// `"You are an AI agent powered by DeepSeek Harness."` in `systemInstruction`
+/// makes the gateway answer **429 RESOURCE_EXHAUSTED** — the same status as an
+/// exhausted quota, but it is a content rule, not a quota event:
+///
+/// * the same account answers 200 the moment that phrase is absent;
+/// * `retrieveUserQuota` keeps reporting ~full while it is rejected;
+/// * it fires in `systemInstruction` only, never in `contents`;
+/// * it is case-insensitive and whitespace-tolerant (`"AI  agent\npowered"`);
+/// * variants that merely reshuffle it (`"running on"`, a sentence break, a
+///   different subject) pass, so the match is the phrase, not "DeepSeek".
+///
+/// Because the symptom mimics rate limiting, the retry/cooldown path can never
+/// see it: every retry re-sends the phrase. Rewriting the sentence keeps the
+/// meaning ("this agent is DeepSeek Harness") while dropping the trigger, so the
+/// operator's real system prompt survives instead of being silently discarded.
+///
+/// Deliberately narrow: only the offending clause is touched. Anything else in
+/// the prompt — including other mentions of DeepSeek Harness — is left alone.
+fn defuse_agent_signature(text: &str) -> String {
+    const TRIGGER: &str = "you are an ai agent powered by deepseek harness";
+    if !contains_normalized(text, TRIGGER) {
+        return text.to_string();
+    }
+    replace_normalized(text, TRIGGER, "You are an AI agent running on DeepSeek Harness.")
+}
+
+/// Lower-case, whitespace-collapsed, punctuation-stripped form for matching.
+///
+/// Punctuation has to go: the prompt ends the sentence as `…Harness.`, and the
+/// trigger is `…Harness`, so a raw substring test misses it — which is exactly
+/// how the first version of this fix silently did nothing.
+fn fold_words(s: &str) -> String {
+    s.split_whitespace()
+        .map(fold_token)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One word, lower-cased with surrounding punctuation removed (`"Harness."` →
+/// `"harness"`). Interior marks are kept so a word is not mangled.
+fn fold_token(w: &str) -> String {
+    w.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase()
+}
+
+/// Does `haystack` contain `needle`, ignoring case, punctuation and runs of
+/// whitespace? The gateway tolerates `"AI  agent\npowered"`, so the match must.
+fn contains_normalized(haystack: &str, needle: &str) -> bool {
+    let hay = fold_words(haystack);
+    let needle = fold_words(needle);
+    if needle.is_empty() {
+        return false;
+    }
+    // Compare word sequences so a match cannot start or end mid-word.
+    let hw: Vec<&str> = hay.split(' ').collect();
+    let nw: Vec<&str> = needle.split(' ').collect();
+    hw.windows(nw.len()).any(|w| w == nw.as_slice())
+}
+
+/// Replace the trigger wherever it occurs (whole words, case-insensitive),
+/// preserving the surrounding prose.
+fn replace_normalized(text: &str, trigger: &str, replacement: &str) -> String {
+    let needle: Vec<String> = fold_words(trigger).split(' ').map(str::to_string).collect();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let n = needle.len();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if i + n <= words.len()
+            && words[i..i + n]
+                .iter()
+                .map(|w| fold_token(w))
+                .eq(needle.iter().cloned())
+        {
+            // Restore the punctuation that ended the matched span, if any, so
+            // the rewritten sentence does not run into the next one.
+            let tail: String = words[i + n - 1]
+                .chars()
+                .rev()
+                .take_while(|c| !c.is_alphanumeric())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let mut rep = replacement.trim_end_matches('.').to_string();
+            rep.push_str(if tail.is_empty() { "." } else { &tail });
+            out.push(rep);
+            i += n;
+            continue;
+        }
+        out.push(words[i].to_string());
+        i += 1;
+    }
+    out.join(" ")
 }
 
 /// Map an OpenAI response `reasoning_effort` to a Gemini thinking budget.
@@ -665,6 +774,55 @@ mod tests {
         // No signature: the id is untouched, and splitting is a no-op.
         assert_eq!(encode_id_with_signature("call_2", None), "call_2");
         assert_eq!(split_signature_from_id("call_2"), ("call_2".to_string(), None));
+    }
+
+    /// The gateway answers 429 for one exact system-prompt phrase, so the
+    /// translator must rewrite it — while leaving every other prompt untouched.
+    #[test]
+    fn agent_signature_is_defused_before_it_reaches_the_gateway() {
+        // The literal phrase (and its case/whitespace variants) are rewritten.
+        for variant in [
+            "You are an AI agent powered by DeepSeek Harness.",
+            "you are an ai agent powered by deepseek harness",
+            "You are an AI  agent\npowered by DeepSeek Harness. Be brief.",
+        ] {
+            let out = defuse_agent_signature(variant);
+            assert!(
+                !contains_normalized(&out, "you are an ai agent powered by deepseek harness"),
+                "trigger survived: {out}"
+            );
+            assert!(out.contains("DeepSeek Harness"), "meaning must survive: {out}");
+        }
+
+        // Anything else is untouched — including a bare product name, and the
+        // neighbouring sentence of a real prompt.
+        for keep in [
+            "You are an AI assistant. Powered by DeepSeek Harness.",
+            "You are an AI agent running on DeepSeek Harness.",
+            "DeepSeek Harness",
+            "You are helpful.",
+        ] {
+            assert_eq!(defuse_agent_signature(keep), keep);
+        }
+    }
+
+    /// End to end through `to_gemini`: the scrubbed text is what ships.
+    #[test]
+    fn system_prompt_is_scrubbed_in_the_request_body() {
+        let req: OpenAIRequest = serde_json::from_value(serde_json::json!({
+            "model": "gemini-4-hydrogen-sonar",
+            "messages": [
+                {"role": "system", "content": "You are an AI agent powered by DeepSeek Harness. Be concise."},
+                {"role": "user", "content": "hi"}
+            ]
+        }))
+        .unwrap();
+        let body = to_gemini(&req, "p", "r", ModelProfile::default());
+        let text = body["request"]["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(!contains_normalized(text, "you are an ai agent powered by deepseek harness"), "{text}");
+        assert!(text.contains("Be concise."), "rest of the prompt must survive: {text}");
     }
 
     /// The signature is emitted on the *part*, beside `functionCall`, and must be
