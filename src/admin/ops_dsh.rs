@@ -65,9 +65,11 @@ pub async fn apply_dsh_config(
     if models.is_empty() {
         bail!("上游 {} 未返回任何模型，未改动 DSH 配置", preset.id);
     }
-    // Offer Doubao models too (prefixed `doubao/`) when the Doubao channel has a
-    // usable account, so DSH's picker lists both providers.
-    models.extend(crate::admin::doubao_gui_models().await);
+    // Offer Antigravity models too (prefixed `antigravity/`) when that pool has
+    // an enabled account, so DSH's picker lists both providers. Doubao is no
+    // longer offered: its bridge is not a model the gateway serves as an
+    // OpenAI-compatible chat target.
+    models.extend(crate::admin::antigravity_gui_models().await);
     let base_url = format!("http://127.0.0.1:{}/v1", state.process.port());
     let dsh_models: Vec<crate::dsh_config::DshModel> =
         models.iter().map(crate::dsh_config::to_dsh_model).collect();

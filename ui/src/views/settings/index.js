@@ -19,7 +19,6 @@ import {
 import { refreshSectionBadges } from './badges.js';
 import { initCredentialPool } from './credential-pool.js';
 import { initChannels } from './channels.js';
-import { initAntigravity } from './antigravity.js';
 import { initClientAccounts } from './client-accounts.js';
 import { initPoolTransfer } from './pool-transfer.js';
 import { applyDshConfig, loadDshConfig } from './dsh.js';
@@ -43,8 +42,6 @@ export function initSettings() {
   // Multi-channel account manager: scan local login states, import, manage.
   // Its commands live in admin_rpc like every other business command.
   void initChannels();
-  // Antigravity (Google Cloud Code) accounts: paste-token login + list.
-  void initAntigravity();
   // Inbound access accounts are a separate list with their own commands; they
   // never touch the identity pool, so they get their own init rather than being
   // folded into initCredentialPool.

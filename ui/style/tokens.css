@@ -80,6 +80,11 @@
   --identity-doubao-tint: rgba(59, 130, 246, .15);
   --identity-doubao: #2563eb;
   --identity-doubao-border: rgba(59, 130, 246, .35);
+  /* Antigravity is a third source; amber keeps it distinct from the green
+     account pill, purple key pill and blue Doubao pill. */
+  --identity-antigravity-tint: rgba(245, 158, 11, .15);
+  --identity-antigravity: #b45309;
+  --identity-antigravity-border: rgba(245, 158, 11, .38);
   /* As with the status colours above, the ink is darker than the fill so the
      10px label on a tint of itself clears 4.5:1 (`#16a34a` on its own tint was
      2.9:1). */
@@ -177,6 +182,9 @@
     --identity-doubao-tint: rgba(96, 165, 250, .18);
     --identity-doubao: #60a5fa;
     --identity-doubao-border: rgba(96, 165, 250, .42);
+    --identity-antigravity-tint: rgba(251, 191, 36, .18);
+    --identity-antigravity: #fbbf24;
+    --identity-antigravity-border: rgba(251, 191, 36, .42);
     /* Brightened, matching the direction the semantic inks take here. */
     --identity-account-ink: #6ee7a0;
     --identity-key-ink: #d8b4fe;

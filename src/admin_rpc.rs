@@ -281,6 +281,50 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
             }
             Ok(out)
         }
+        "ag_fetch_models" => admin::fetch_antigravity_models(&state.client).await,
+        "ag_login_start" => {
+            let label = args.get("label").and_then(Value::as_str).unwrap_or_default();
+            let redirect = args.get("redirect_uri").and_then(Value::as_str);
+            admin::start_antigravity_login(redirect, label)
+        }
+        "ag_login_poll" => {
+            let state_id = req_str(&args, "state")?;
+            let code = args.get("code").and_then(Value::as_str);
+            let out = admin::poll_antigravity_login(&state.client, &state_id, code).await?;
+            // A finished login puts an account in the store, so the pool must
+            // see it before the next request is routed.
+            if out.get("status").and_then(Value::as_str) == Some("success") {
+                if let Some(pool) = crate::antigravity::pool() {
+                    pool.reload_from_store().await;
+                }
+            }
+            Ok(out)
+        }
+        "ag_refresh_quota" => {
+            let id = req_str(&args, "id")?;
+            let out = admin::refresh_antigravity_quota(&state.client, &id).await?;
+            if let Some(pool) = crate::antigravity::pool() {
+                pool.reload_from_store().await;
+            }
+            Ok(out)
+        }
+        "ag_refresh_quotas_all" => {
+            let out = admin::refresh_all_antigravity_quotas(&state.client).await?;
+            state
+                .logs
+                .push(
+                    "INFO",
+                    format!(
+                        "已刷新 Antigravity 额度: {} 个账号，{} 个读取成功",
+                        out["total"], out["ok"]
+                    ),
+                )
+                .await;
+            if let Some(pool) = crate::antigravity::pool() {
+                pool.reload_from_store().await;
+            }
+            Ok(out)
+        }
         "wb_preferences" => Ok(admin::preferences_json()),
         "wb_credentials_toggle" => {
             let id = req_str(&args, "id")?;
@@ -1034,8 +1078,9 @@ async fn apply_codex_config(bound_port: u16) -> Result<Value> {
     if models.is_empty() {
         bail!("上游 {} 未返回任何模型，未改动 Codex 配置", preset.id);
     }
-    // Include Doubao models (prefixed `doubao/`) when that channel has an account.
-    models.extend(crate::admin::doubao_gui_models().await);
+    // Include Antigravity models (prefixed `antigravity/`) when that pool has an
+    // account. Doubao is deliberately not offered here (see ops_dsh.rs).
+    models.extend(crate::admin::antigravity_gui_models().await);
     let (catalog_path, config_path) = crate::codex_config::write_catalog(&models, &config_path)
         .map_err(|e| anyhow!("写入 Codex 配置失败: {e}"))?;
     // Wire the provider and its key too. The catalog only fixes the *picker*;

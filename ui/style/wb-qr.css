@@ -114,3 +114,36 @@
   cursor: pointer;
 }
 
+
+/* ── Antigravity link-based login ─────────────────────────────────────────
+   Unlike the QR flows, there is nothing to scan: the operator opens a Google
+   consent link and the account lands by itself. The URL row is the primary
+   control, so it gets the full width and the two actions sit beside it. */
+
+.wb-ag-link-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+.wb-ag-link-row .log-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+}
+
+.wb-ag-fallback {
+  margin-top: 16px;
+  font-size: 12px;
+}
+
+.wb-ag-fallback summary {
+  cursor: pointer;
+  color: var(--text-muted, #888);
+}
+
+.wb-ag-fallback[open] summary {
+  margin-bottom: 8px;
+}

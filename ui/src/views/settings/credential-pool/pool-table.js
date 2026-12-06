@@ -36,15 +36,19 @@ export async function renderIdentityPool() {
   const listEl = $('#wb-identity-list');
   if (!listEl) return;
   try {
-    const [credsRes, keysRes, doubaoRes] = await Promise.all([
+    const [credsRes, keysRes, doubaoRes, agRes] = await Promise.all([
       invoke('wb_credentials_list'),
       invoke('api_keys_list'),
       // Doubao accounts live in their own store/channel; shown here merged
       // (display-only) so the first 账号池 row is the one place to see every
       // auto-login account, tagged by source.
       invoke('channels_accounts_list', { channel: 'doubao' }).catch(() => ({ accounts: [] })),
+      // Antigravity accounts likewise live in their own store; merged here so
+      // the identity pool is the single place to manage them.
+      invoke('ag_accounts_list').catch(() => ({ accounts: [] })),
     ]);
     const doubaoAccounts = doubaoRes?.accounts || [];
+    const agAccounts = agRes?.accounts || [];
     const creds = credsRes?.credentials || [];
     const keys = keysRes?.keys || [];
     // Credentials and keys are one ordered list in the GUI (a drag can put a key
@@ -60,7 +64,7 @@ export async function renderIdentityPool() {
       || '';
     const effDefault = defaultIdentityId || proxyRsEffectiveDefault(creds, keys);
 
-    const hasAny = creds.length || keys.length || doubaoAccounts.length;
+    const hasAny = creds.length || keys.length || doubaoAccounts.length || agAccounts.length;
 
     // Keep the unified default-identity selector in sync. The first two options
     // (fallback, and "no account pool") are static; the rest are every identity
@@ -249,6 +253,93 @@ export async function renderIdentityPool() {
       }).join('');
       const header = html`<div class="wb-pool-source-sep"><span class="badge-pill wb-type-pill wb-type-doubao">豆包</span> 豆包工作账号（独立池，走豆包桥）</div>`;
       listEl.innerHTML += header + doubaoRows;
+    }
+
+    // Antigravity accounts: merged the same way as Doubao — visible and
+    // manageable in the identity pool, but outside the WorkBuddy failover order
+    // (its own pool selects accounts by usability).
+    if (agAccounts.length) {
+      const agRows = agAccounts.map((a) => {
+        const stateLabel = {
+          ok: '✅ 可用',
+          disabled: '⏸ 已禁用',
+          cooldown: '⏳ 冷却中',
+          expired: '⏰ 已过期',
+          relogin: '⚠️ 需重新登录',
+        }[a.state] || a.state;
+        const stateClass = a.state === 'ok' ? 'wb-state-ok' : 'wb-state-disabled';
+        const typePill = raw('<span class="badge-pill wb-type-pill wb-type-antigravity">Antigravity</span>');
+        const quotaChip = a.quotaRemaining == null
+          ? raw('<span class="wb-points hint" title="点「刷新积分」获取">🎫 未刷新</span>')
+          : raw(`<span class="wb-points" title="Antigravity 剩余额度（最低 remainingFraction）">🎫 ${(a.quotaRemaining * 100).toFixed(1)}%</span>`);
+        return html`<div class="wb-credential-row" data-ag-row="${a.id}">
+          <span class="wb-drag-handle" aria-hidden="true">·</span>
+          <div class="wb-credential-main">
+            ${typePill}
+            <span class="wb-credential-label">${a.email || a.label || a.id}</span>
+            <span class="badge-pill wb-state-pill ${stateClass}">${stateLabel}</span>
+            ${a.lastError ? raw(`<span class="badge-pill wb-relogin-pill" title="${a.lastError}">异常</span>`) : ''}
+            ${quotaChip}
+            <span class="wb-credential-id mono" title="${a.projectId || ''}">${a.id}</span>
+          </div>
+          <div class="wb-credential-actions">
+            <button type="button" class="btn btn-small" data-ag-quota="${a.id}" title="刷新此账号的剩余额度">刷新积分</button>
+            <button type="button" class="btn btn-small" data-ag-toggle="${a.id}" data-enabled="${a.enabled ? '1' : '0'}">
+              ${a.enabled ? '禁用' : '启用'}
+            </button>
+            <button type="button" class="btn btn-small btn-danger" data-ag-delete="${a.id}">删除</button>
+          </div>
+        </div>`;
+      }).join('');
+      const header = html`<div class="wb-pool-source-sep"><span class="badge-pill wb-type-pill wb-type-antigravity">Antigravity</span> Antigravity 账号（Google Cloud Code，走 antigravity/ 前缀）</div>`;
+      listEl.innerHTML += header + agRows;
+
+      // Row actions. Each reloads the pool because the Antigravity pool is a
+      // process-global cache of this store.
+      for (const btn of listEl.querySelectorAll('[data-ag-quota]')) {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.agQuota;
+          btn.disabled = true;
+          btn.textContent = '...';
+          try {
+            const out = await invoke('ag_refresh_quota', { id });
+            showWbStatus(`Antigravity ${id} 剩余额度 ${(out.remainingFraction * 100).toFixed(1)}%`);
+            await renderIdentityPool();
+          } catch (e) {
+            showWbStatus('刷新额度失败: ' + e, true);
+            btn.disabled = false;
+            btn.textContent = '刷新积分';
+          }
+        });
+      }
+      for (const btn of listEl.querySelectorAll('[data-ag-toggle]')) {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.agToggle;
+          const enabled = btn.dataset.enabled !== '1';
+          btn.disabled = true;
+          try {
+            await invoke('ag_account_toggle', { id, enabled });
+            await renderIdentityPool();
+          } catch (e) {
+            showWbStatus('切换失败: ' + e, true);
+            btn.disabled = false;
+          }
+        });
+      }
+      for (const btn of listEl.querySelectorAll('[data-ag-delete]')) {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.agDelete;
+          btn.disabled = true;
+          try {
+            await invoke('ag_account_delete', { id });
+            showWbStatus('已删除 Antigravity 账号');
+            await renderIdentityPool();
+          } catch (e) {
+            showWbStatus('删除失败: ' + e, true);
+            btn.disabled = false;
+          }
+        });
+      }
     }
 
     wireCredentialDrag(listEl);

@@ -10,6 +10,7 @@
 
 import { setOAuthPoolRefresh } from '../oauth-qr.js';
 import { initRelogin, setReloginPoolRefresh } from '../relogin.js';
+import { setAgPoolRefresh } from '../antigravity-login.js';
 import { renderIdentityPool } from './pool-table.js';
 import { setPoolRepaint } from './drag.js';
 import {
@@ -28,6 +29,7 @@ export function initCredentialPool() {
   // one — importing this file from them would close a cycle.
   setOAuthPoolRefresh(renderIdentityPool);
   setReloginPoolRefresh(renderIdentityPool);
+  setAgPoolRefresh(renderIdentityPool);
   setPoolRepaint(renderIdentityPool);
   initRelogin();
   initAutomationDialog();

@@ -9,6 +9,7 @@ import { $ } from '../../../core/dom.js';
 import { invoke } from '../../../core/ipc.js';
 import { refreshStatus } from '../../overview.js';
 import { startQrCodeLogin } from '../oauth-qr.js';
+import { startAntigravityLogin } from '../antigravity-login.js';
 import { triggerBatchCheckin } from '../checkin.js';
 import { showWbStatus } from './status.js';
 import { renderIdentityPool } from './pool-table.js';
@@ -16,6 +17,7 @@ import { renderIdentityPool } from './pool-table.js';
 /** Toolbar entries that open flows owned by other modules. */
 export function initQuickActions() {
   $('#btn-wb-qrcode')?.addEventListener('click', startQrCodeLogin);
+  $('#btn-ag-login')?.addEventListener('click', startAntigravityLogin);
   $('#btn-wb-checkin-all')?.addEventListener('click', triggerBatchCheckin);
 }
 
