@@ -101,15 +101,90 @@ pub(crate) fn apply_headers(
 /// they return 429/quota on this tier. Each entry is `(id, supports_thinking,
 /// default thinking budget)`. Unknown ids are passed through as-is.
 pub const STATIC_MODELS: &[(&str, bool, Option<u32>)] = &[
-    ("gemini-3-flash", true, Some(8000)),
-    ("gemini-3.8-flash-tiered", true, Some(8000)),
-    ("gemini-3.1-flash-lite", true, Some(1024)),
-    ("gemini-3.5-flash-lite", true, Some(1024)),
-    ("gemini-2.5-flash", true, Some(8000)),
-    ("gemini-2.5-flash-thinking", true, Some(16000)),
-    ("gemini-2.5-flash-lite", true, Some(1024)),
     ("gemini-4-hydrogen-sonar", true, Some(8000)),
+    ("gemini-3-flash", true, Some(8000)),
 ];
+
+/// Model ids the gateway lists but a chat entry point must not offer.
+///
+/// `fetchAvailableModels` returns every model the *client* uses for anything —
+/// 14 ids on a free account — and each is tagged for a purpose by the response's
+/// own classification fields (`agentModelSorts`, `commandModelIds`,
+/// `imageGenerationModelIds`, `mqueryModelIds`, `webSearchModelIds`,
+/// `commitMessageModelIds`, `audioTranscriptionModelIds`, `tieredModelIds`).
+///
+/// Only two of those ids are general chat models. The rest are equipment of the
+/// IDE, and offering them as chat models fails in ways the user cannot diagnose:
+///
+/// | ids | what they actually are |
+/// |---|---|
+/// | `tab_flash_lite_preview`, `tab_jump_flash_lite_preview` | editor Tab completion, 16K, absent from every classification list |
+/// | `gemini-3.1-flash-image`, `gemini-nano-banana-3` | `imageGenerationModelIds` — image **generation**, not chat |
+/// | `gemini-3.5-flash-lite` | `mqueryModelIds` + `webSearchModelIds` + `commitMessageModelIds` — the IDE's own helper |
+/// | `gemini-2.5-flash*` | legacy aliases whose `displayName` is literally `"Gemini 3.5 Flash Lite"`, i.e. the same tier under an old id |
+/// | `gemini-3.8-flash-tiered` | `tieredModelIds` router id (auto-selects flash/pro); the client never shows it by name |
+/// | `claude-*` | `disabled: true` — paid-only, rejected on a free account |
+///
+/// The official client shows exactly one Gemini 4 entry because its picker is
+/// driven by `agentModelSorts`, which on this tier lists only the paid Claude
+/// models. Matching that means the gateway offers the sonar id plus the one
+/// command model — not the IDE's whole inventory.
+pub fn is_chat_model(id: &str) -> bool {
+    // Everything the IDE tags for a narrower purpose, matched by the shapes the
+    // upstream itself uses.
+    !(id.starts_with("tab_")
+        || id.contains("-image")
+        || id.contains("banana")
+        || id.contains("-tiered")
+        || id.starts_with("claude-")
+        // Legacy aliases of the same tier (`gemini-2.5-flash*` all display as
+        // "Gemini 3.5 Flash Lite"). Keep the modern ids only.
+        || id.starts_with("gemini-2.5-")
+        // `gemini-3.5-flash-lite` is the IDE's mquery/webSearch/commit helper.
+        || id == "gemini-3.5-flash-lite"
+        || id == "gemini-3.1-flash-lite")
+}
+
+#[cfg(test)]
+mod chat_model_tests {
+    use super::is_chat_model;
+
+    /// The two general chat models the gateway should expose.
+    #[test]
+    fn keeps_the_chat_models() {
+        assert!(is_chat_model("gemini-4-hydrogen-sonar"));
+        assert!(is_chat_model("gemini-3-flash"));
+    }
+
+    /// Everything else the IDE lists is tagged for a narrower purpose by the
+    /// response's own classification fields — offering it as a chat model
+    /// produces requests that cannot work.
+    #[test]
+    fn drops_the_ides_own_models() {
+        for id in [
+            // editor Tab completion, in no classification list at all
+            "tab_flash_lite_preview",
+            "tab_jump_flash_lite_preview",
+            // imageGenerationModelIds — generation, not chat
+            "gemini-3.1-flash-image",
+            "gemini-nano-banana-3",
+            // mquery / webSearch / commitMessage helper
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            // tieredModelIds router id, never shown by name
+            "gemini-3.8-flash-tiered",
+            // legacy aliases whose displayName is "Gemini 3.5 Flash Lite"
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash-thinking",
+            // paid-only
+            "claude-opus-5-5-disabled",
+            "claude-sonnet-5-5-disabled",
+        ] {
+            assert!(!is_chat_model(id), "{id} must not be offered as a chat model");
+        }
+    }
+}
 
 /// Resolve a model id to its thinking profile. Unknown ids are assumed not to
 /// accept a `thinkingConfig` (safer: omit it rather than 400).

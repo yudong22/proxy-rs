@@ -33,6 +33,11 @@ pub struct AgError {
     /// reset, timeout). This is a network blip, **not** a statement about the
     /// account, so it must not bench the account the way a real 429 does.
     pub transport: bool,
+    /// Google's `VALIDATION_REQUIRED` link: the account itself needs verifying
+    /// in a browser. Retrying or refreshing the token cannot fix it, so the URL
+    /// is carried through to the caller instead of being flattened away with
+    /// the rest of the error detail.
+    pub validation_url: Option<String>,
 }
 
 impl std::fmt::Display for AgError {
@@ -56,6 +61,7 @@ impl AgError {
             message,
             retry_after_ms: None,
             transport: true,
+            validation_url: None,
         }
     }
 
@@ -71,10 +77,26 @@ impl AgError {
 
     /// Whether the access token is the problem (renew then retry once).
     pub fn is_auth(&self) -> bool {
+        if self.needs_account_verification() {
+            return false;
+        }
         self.status == 401
             || (self.status == 403 && !self.includes_quota())
             || self.status_str == "UNAUTHENTICATED"
             || self.status_str == "PERMISSION_DENIED"
+    }
+
+    /// Google wants the *account* verified in a browser (`VALIDATION_REQUIRED`).
+    ///
+    /// Distinct from an expired token: renewing produces a perfectly valid
+    /// token that is refused for the same reason, so the refresh-and-retry path
+    /// spends a round trip to arrive back at the same 403. The operator has to
+    /// click Google's link once; nothing the gateway can do clears it.
+    pub fn needs_account_verification(&self) -> bool {
+        self.status == 403
+            && (self.status_str == "PERMISSION_DENIED"
+                || self.message.to_ascii_lowercase().contains("verify your account"))
+            && self.validation_url.is_some()
     }
 
     /// Whether this is a bad-request class error (do not retry).
@@ -101,6 +123,20 @@ fn parse_error(status: u16, body: &str) -> AgError {    let v: Value = serde_jso
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| crate::util::truncate(body, 300));
+    // `VALIDATION_REQUIRED` carries the browser URL that actually fixes the
+    // account. Surfacing it is the difference between "verify your account"
+    // (useless without knowing where) and a one-click route to Google's page.
+    let validation_url = err
+        .and_then(|e| e.get("details"))
+        .and_then(Value::as_array)
+        .and_then(|d| {
+            d.iter().find_map(|item| {
+                item.get("metadata")
+                    .and_then(|m| m.get("validation_url"))
+                    .and_then(Value::as_str)
+            })
+        })
+        .map(str::to_string);
     let retry_after_ms = err
         .and_then(|e| e.get("details"))
         .and_then(Value::as_array)
@@ -115,6 +151,7 @@ fn parse_error(status: u16, body: &str) -> AgError {    let v: Value = serde_jso
         message,
         retry_after_ms,
         transport: false,
+        validation_url,
     }
 }
 
@@ -159,6 +196,7 @@ fn version_gate_error(text: &str) -> Option<AgError> {
             ),
             retry_after_ms: None,
             transport: false,
+            validation_url: None,
         })
     } else {
         None
@@ -197,6 +235,7 @@ pub async fn generate(
         message: format!("响应非 JSON: {e}"),
         retry_after_ms: None,
         transport: false,
+        validation_url: None,
     })?;
     // Unwrap `{response: …}` if present.
     let inner = v.get("response").cloned().unwrap_or(v);
@@ -331,7 +370,7 @@ fn bridge_gemini_sse(
             if buffer.len() > 1024 * 1024 {
                 yield Err(AgError { status: 502, status_str: String::new(),
                     message: "上游 SSE 帧过长（未终止）".to_string(), retry_after_ms: None,
-                    transport: false });
+                    transport: false, validation_url: None });
                 return;
             }
             while let Some(pos) = buffer.find("\n\n") {
@@ -427,6 +466,35 @@ mod tests {
         assert_eq!(e.status_str, "RESOURCE_EXHAUSTED");
         assert!(e.is_quota());
         assert_eq!(e.retry_after_ms, Some(17_000));
+    }
+
+    /// `VALIDATION_REQUIRED` means Google wants the human to verify the
+    /// account. It arrives as a 403 PERMISSION_DENIED, which used to be read as
+    /// "token expired": the pool then refreshed the token, retried, and failed
+    /// identically. Two things must hold — it is not an auth/refresh case, and
+    /// the URL that fixes it survives parsing.
+    #[test]
+    fn account_verification_is_terminal_and_keeps_its_url() {
+        let body = r#"{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/v3/signin/continue?plt=abc"}}]}}"#;
+        let e = parse_error(403, body);
+        assert!(
+            e.validation_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://accounts.google.com/v3/signin/continue")
+        );
+        assert!(e.needs_account_verification());
+        assert!(!e.is_auth(), "must not trigger a token refresh");
+        assert!(!e.is_retryable(), "must not be retried");
+    }
+
+    /// An ordinary 403 (revoked token) stays an auth case so it still refreshes.
+    #[test]
+    fn plain_403_without_a_validation_url_still_renews() {
+        let e = parse_error(403, r#"{"error":{"code":403,"message":"forbidden","status":"PERMISSION_DENIED"}}"#);
+        assert!(e.validation_url.is_none());
+        assert!(!e.needs_account_verification());
+        assert!(e.is_auth());
     }
 
     #[test]

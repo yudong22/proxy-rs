@@ -315,6 +315,12 @@ async fn classify(
         return Some(Action::Fail(proxy_error(err.clone())));
     }
 
+    // Account verification is terminal: the same token is refused until the
+    // human clicks Google's link, so retrying only burns the caller's budget.
+    if err.needs_account_verification() {
+        return Some(Action::Fail(proxy_error(err.clone())));
+    }
+
     if err.is_retryable() || err.is_auth() {
         // A 429 from this gateway is a **burst** rate-limit, not an exhausted
         // wallet: `retrieveUserQuota` keeps reporting ~full, and the very same
@@ -371,6 +377,29 @@ async fn classify(
 }
 
 fn proxy_error(err: AgError) -> ProxyError {
+    // `VALIDATION_REQUIRED`: the account needs a browser check. Retrying or
+    // renewing the token cannot clear it, so say what to do instead of echoing
+    // a bare "Verify your account to continue." the operator cannot act on.
+    if err.needs_account_verification() {
+        let url = err.validation_url.as_deref().unwrap_or("");
+        let message = format!(
+            "Antigravity 账号需要人工验证：请在浏览器打开 {url} 完成验证后重试（这不是 API Key 失效，也无需重新登录本网关）"
+        );
+        let body = serde_json::json!({
+            "error": {
+                "message": message,
+                "status": "ACCOUNT_VERIFICATION_REQUIRED",
+                "validation_url": url,
+            }
+        })
+        .to_string();
+        return ProxyError::UpstreamRejected {
+            status: 403,
+            message,
+            body,
+        };
+    }
+
     // Antigravity quota/rate (429) and permission (403) are states the client
     // can act on; relay the status verbatim instead of the generic 502 the
     // shared path would give. Everything else stays `from_upstream`.

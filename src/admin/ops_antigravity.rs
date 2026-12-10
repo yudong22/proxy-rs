@@ -144,7 +144,10 @@ pub async fn fetch_antigravity_models(client: &reqwest::Client) -> Result<Value>
             from_live = !live.is_empty();
             models = live
                 .into_iter()
-                .filter(|m| !m.disabled)
+                // `disabled` = paid-only; `is_chat_model` drops the IDE's Tab,
+                // image-generation and helper models that cannot serve a chat
+                // request (see its doc for the per-id evidence).
+                .filter(|m| !m.disabled && crate::antigravity::is_chat_model(&m.id))
                 .map(|m| {
                     json!({
                         "id": format!("antigravity/{}", m.id),
