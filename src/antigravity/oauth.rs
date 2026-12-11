@@ -184,8 +184,8 @@ pub struct StartedLogin {
 }
 
 /// Mint a consent URL and remember its PKCE verifier under `state`.
-pub fn start_login(redirect_uri: Option<&str>, label: &str) -> StartedLogin {
-    let authorized = build_authorize_url(redirect_uri);
+pub fn start_login(redirect_uri: Option<&str>, label: &str) -> anyhow::Result<StartedLogin> {
+    let authorized = build_authorize_url(redirect_uri)?;
     let now = crate::util::unix_millis();
     let mut table = pending().lock().unwrap_or_else(|e| e.into_inner());
     // Drop expired entries while we hold the lock; cheap and keeps the map small.
@@ -205,11 +205,11 @@ pub fn start_login(redirect_uri: Option<&str>, label: &str) -> StartedLogin {
     // Capture the browser's redirect on the loopback port so the account fills
     // itself in; if the port is taken the operator can still paste the URL.
     spawn_callback_listener(&authorized.redirect_uri);
-    StartedLogin {
+    Ok(StartedLogin {
         state: authorized.state,
         url: authorized.url,
         redirect_uri: authorized.redirect_uri,
-    }
+    })
 }
 
 /// Outcome of one poll.
@@ -368,7 +368,10 @@ fn default_redirect_uri() -> String {
 
 /// Per-flow PKCE + state, the caller persists these and passes `verifier` back
 /// to [`LoginInput::AuthCode`]. `url` is the Google consent page to open.
-pub fn build_authorize_url(redirect_uri: Option<&str>) -> AuthorizeUrl {
+///
+/// Fails when the OAuth client id is not configured (see
+/// [`super::client_id`]); there is nothing to put in the URL without it.
+pub fn build_authorize_url(redirect_uri: Option<&str>) -> anyhow::Result<AuthorizeUrl> {
     use base64::Engine;
     use sha2::Digest;
 
@@ -389,24 +392,25 @@ pub fn build_authorize_url(redirect_uri: Option<&str>) -> AuthorizeUrl {
         .collect::<Vec<_>>()
         .join("%20");
 
+    let client_id = super::client_id()?;
     let url = format!(
         "{}?client_id={}&redirect_uri={}&response_type=code&scope={}\
          &access_type=offline&prompt=consent&include_granted_scopes=true\
          &code_challenge={}&code_challenge_method=S256&state={}",
         authorize_endpoint(),
-        urlencode(super::CLIENT_ID),
+        urlencode(&client_id),
         urlencode(&redirect_uri),
         scope,
         urlencode(&challenge),
         urlencode(&state),
     );
 
-    AuthorizeUrl {
+    Ok(AuthorizeUrl {
         url,
         verifier,
         redirect_uri,
         state,
-    }
+    })
 }
 
 /// A PKCE code verifier: 64 URL-safe random characters (RFC 7636 allows 43–128).
@@ -455,12 +459,14 @@ pub async fn exchange_and_build(
             verifier,
             redirect_uri,
         } => {
+            let client_id = super::client_id()?;
+            let client_secret = super::client_secret()?;
             let v = token_request(
                 client,
                 &[
                     ("grant_type", "authorization_code"),
-                    ("client_id", super::CLIENT_ID),
-                    ("client_secret", super::CLIENT_SECRET),
+                    ("client_id", client_id.as_str()),
+                    ("client_secret", client_secret.as_str()),
                     ("code", code.as_str()),
                     ("code_verifier", verifier.as_str()),
                     ("redirect_uri", redirect_uri.as_str()),

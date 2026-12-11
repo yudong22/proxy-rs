@@ -67,7 +67,7 @@ pub async fn add_antigravity_account(
 
 /// Mint a Google consent URL the console can open/copy (step 1 of the login).
 pub fn start_antigravity_login(redirect_uri: Option<&str>, label: &str) -> Result<Value> {
-    let started = crate::antigravity::start_login(redirect_uri, label);
+    let started = crate::antigravity::start_login(redirect_uri, label)?;
     Ok(json!({
         "ok": true,
         "state": started.state,

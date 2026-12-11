@@ -71,6 +71,9 @@ async fn link_login_fills_the_account_in_when_the_code_arrives() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let base = format!("http://{addr}");
 
+    // The OAuth client is configuration now, not a compiled-in constant.
+    std::env::set_var("PROXY_ANTIGRAVITY_CLIENT_ID", "test-client.apps.googleusercontent.com");
+    std::env::set_var("PROXY_ANTIGRAVITY_CLIENT_SECRET", "test-secret");
     std::env::set_var("PROXY_ANTIGRAVITY_AUTHORIZE_URL", "https://consent.test/auth");
     std::env::set_var("PROXY_ANTIGRAVITY_TOKEN_URL", format!("{base}/token"));
     std::env::set_var("PROXY_ANTIGRAVITY_USERINFO_URL", format!("{base}/userinfo"));
@@ -79,7 +82,7 @@ async fn link_login_fills_the_account_in_when_the_code_arrives() {
     // `loadCodeAssist` goes through the gateway base, not the token endpoint.
     std::env::set_var("PROXY_ANTIGRAVITY_UPSTREAM", &base);
 
-    let started = proxy_rs::antigravity::start_login(None, "测试号");
+    let started = proxy_rs::antigravity::start_login(None, "测试号").expect("authorize url");
     assert!(started.url.starts_with("https://consent.test/auth?"), "url={}", started.url);
     assert!(started.url.contains("code_challenge_method=S256"));
     assert!(!started.state.is_empty());
@@ -140,6 +143,8 @@ async fn loopback_callback_captures_the_code_and_finishes_the_login() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let base = format!("http://{addr}");
+    std::env::set_var("PROXY_ANTIGRAVITY_CLIENT_ID", "test-client.apps.googleusercontent.com");
+    std::env::set_var("PROXY_ANTIGRAVITY_CLIENT_SECRET", "test-secret");
     std::env::set_var("PROXY_ANTIGRAVITY_AUTHORIZE_URL", "https://consent.test/auth");
     std::env::set_var("PROXY_ANTIGRAVITY_TOKEN_URL", format!("{base}/token"));
     std::env::set_var("PROXY_ANTIGRAVITY_USERINFO_URL", format!("{base}/userinfo"));
@@ -152,7 +157,7 @@ async fn loopback_callback_captures_the_code_and_finishes_the_login() {
     let redirect = format!("http://127.0.0.1:{port}/oauth-callback");
     std::env::set_var("PROXY_ANTIGRAVITY_REDIRECT_URI", &redirect);
 
-    let started = proxy_rs::antigravity::start_login(None, "回填号");
+    let started = proxy_rs::antigravity::start_login(None, "回填号").expect("authorize url");
     // Give the background listener a moment to bind.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let hit = reqwest::get(format!("{redirect}?state={}&code=test-code", started.state)).await;

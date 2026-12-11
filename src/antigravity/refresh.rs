@@ -62,6 +62,8 @@ pub async fn refresh_access_token(
         anyhow::bail!("该账号没有 refresh_token，无法自动续期；请重新粘贴");
     }
 
+    let client_id = super::client_id()?;
+    let client_secret = super::client_secret()?;
     let now = crate::util::unix_millis();
     let resp = client
         .post(super::token_url())
@@ -69,8 +71,8 @@ pub async fn refresh_access_token(
         .header("User-Agent", "Go-http-client/2.0")
         .form(&[
             ("grant_type", "refresh_token"),
-            ("client_id", super::CLIENT_ID),
-            ("client_secret", super::CLIENT_SECRET),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("refresh_token", cred.refresh_token.as_str()),
         ])
         .timeout(std::time::Duration::from_secs(30))

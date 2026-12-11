@@ -44,10 +44,27 @@ pub const DEFAULT_UPSTREAM: &str = "https://daily-cloudcode-pa.googleapis.com";
 /// Google OAuth token endpoint.
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
-/// Community-confirmed installed-app OAuth client (public value, not a secret).
-pub const CLIENT_ID: &str =
-    "REPLACED_CLIENT_ID.apps.googleusercontent.com";
-pub const CLIENT_SECRET: &str = "REPLACED_CLIENT_SECRET";
+/// The installed-app OAuth client id.
+///
+/// Supplied at runtime via `PROXY_ANTIGRAVITY_CLIENT_ID` rather than compiled in:
+/// this is a distributed third-party client credential, and checking it into
+/// git trips GitHub's secret scanning (which blocks the push outright).
+pub(crate) fn client_id() -> anyhow::Result<String> {
+    crate::env::non_empty("PROXY_ANTIGRAVITY_CLIENT_ID").ok_or_else(|| {
+        anyhow::anyhow!(
+            "未配置 Antigravity OAuth client_id：请设置环境变量 PROXY_ANTIGRAVITY_CLIENT_ID"
+        )
+    })
+}
+
+/// The installed-app OAuth client secret, from `PROXY_ANTIGRAVITY_CLIENT_SECRET`.
+pub(crate) fn client_secret() -> anyhow::Result<String> {
+    crate::env::non_empty("PROXY_ANTIGRAVITY_CLIENT_SECRET").ok_or_else(|| {
+        anyhow::anyhow!(
+            "未配置 Antigravity OAuth client_secret：请设置环境变量 PROXY_ANTIGRAVITY_CLIENT_SECRET"
+        )
+    })
+}
 
 /// Client `User-Agent`. Must track the installed Antigravity client's major
 /// version: older values (1.x) are rejected by the gateway with a 200 stream

@@ -115,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
         return finish_exchange(&client, extract_code(&code), verifier, redirect, &label).await;
     }
 
-    let auth = proxy_rs::antigravity::build_authorize_url(redirect.as_deref());
+    let auth = proxy_rs::antigravity::build_authorize_url(redirect.as_deref())?;
     if print_pair {
         // Emit the three fields on their own lines so a caller can capture them.
         println!("URL={}", auth.url);

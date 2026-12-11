@@ -58,9 +58,12 @@
 
 OAuth client id/secret 与 token refresh 细节见社区实现（[liuw1535/antigravity2api-nodejs](https://github.com/liuw1535/antigravity2api-nodejs)、
 [stravia-ai 调研](https://github.com/stravia-ai/straviaplatform/blob/40238e8281ce39165412a0aa8e3e2db9e6429c5a/docs/research/antigravity-oauth.md)），
-OAuth client 凭据已由逆向确认（Google installed-app 公开值，非机密，三方一致）：
-- `client_id = REPLACED_CLIENT_ID.apps.googleusercontent.com`
-- `client_secret = REPLACED_CLIENT_SECRET`
+OAuth client 凭据由逆向确认（三方一致），但**不写入仓库**：GitHub 的 secret
+scanning 会把它们判为泄露并直接拒绝 push。运行时通过环境变量提供：
+- `PROXY_ANTIGRAVITY_CLIENT_ID`
+- `PROXY_ANTIGRAVITY_CLIENT_SECRET`
+
+未配置时，授权链接生成与 token 刷新会返回明确的配置错误，而不是静默失败。
 
 授权：`https://accounts.google.com/o/oauth2/v2/auth` + PKCE S256 + `access_type=offline` +
 `prompt=consent`，社区用 `http://localhost:51121/oauth-callback`，官方 CLI 用
@@ -340,17 +343,17 @@ Google **没有**公开 v1internal 契约，全部为逆向。
 curl -X POST 'https://oauth2.googleapis.com/token' \
  -H 'Content-Type: application/x-www-form-urlencoded;charset=UTF-8' \
  -H 'User-Agent: Go-http-client/2.0' \
- -d 'client_id=REPLACED_CLIENT_ID.apps.googleusercontent.com\
-&client_secret=REPLACED_CLIENT_SECRET\
+ -d "client_id=$PROXY_ANTIGRAVITY_CLIENT_ID\
+&client_secret=$PROXY_ANTIGRAVITY_CLIENT_SECRET\
 &code=<AUTH_CODE>&grant_type=authorization_code\
 &redirect_uri=http://localhost:51121/oauth-callback&code_verifier=<VERIFIER>'
 
 # 刷新（refresh_token 为空响应时保留原值）
 curl -X POST 'https://oauth2.googleapis.com/token' \
  -H 'Content-Type: application/x-www-form-urlencoded' -H 'User-Agent: Go-http-client/2.0' \
- -d 'client_id=1071006060591-...apps.googleusercontent.com\
-&client_secret=REPLACED_CLIENT_SECRET\
-&grant_type=refresh_token&refresh_token=1//<REFRESH_TOKEN>'
+ -d "client_id=$PROXY_ANTIGRAVITY_CLIENT_ID\
+&client_secret=$PROXY_ANTIGRAVITY_CLIENT_SECRET\
+&grant_type=refresh_token&refresh_token=1//<REFRESH_TOKEN>"
 ```
 
 ### 8.2 推理请求头：两条流派
