@@ -12,22 +12,18 @@ use serde::{Deserialize, Serialize};
 pub enum ChannelId {
     /// WorkBuddy / CodeBuddy login-state credentials (`workbuddy-credentials.json`).
     Workbuddy,
-    /// Doubao Work (豆包工作) login state from Chromium Local Storage + Cookies.
-    Doubao,
 }
 
 impl ChannelId {
     pub fn as_str(self) -> &'static str {
         match self {
             ChannelId::Workbuddy => "workbuddy",
-            ChannelId::Doubao => "doubao",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "workbuddy" | "workbuddy-cn" | "workbuddy-i" => Some(ChannelId::Workbuddy),
-            "doubao" | "doubao-work" | "豆包工作" => Some(ChannelId::Doubao),
             _ => None,
         }
     }
@@ -105,8 +101,6 @@ mod tests {
 
     #[test]
     fn channel_ids_parse_from_display_names() {
-        assert_eq!(ChannelId::parse("doubao"), Some(ChannelId::Doubao));
-        assert_eq!(ChannelId::parse("豆包工作"), Some(ChannelId::Doubao));
         assert_eq!(ChannelId::parse("workbuddy-cn"), Some(ChannelId::Workbuddy));
         assert_eq!(ChannelId::parse("nonsense"), None);
     }
@@ -123,7 +117,7 @@ mod tests {
     #[test]
     fn discovery_payload_is_snake_case_for_the_ui() {
         let result = DiscoveryResult {
-            channel: "doubao".into(),
+            channel: "workbuddy".into(),
             valid_count: 1,
             preview_token: "t".into(),
             files: vec![DetectedCredential {

@@ -58,15 +58,6 @@ pub fn builtin_presets() -> Vec<ProviderPreset> {
             force_stream: true,
         },
         ProviderPreset {
-            id: "doubao-work".to_string(),
-            name: "豆包工作 (api-normal.doubao.com)".to_string(),
-            chat_completions_url: "https://api-normal.doubao.com/chat/completion".to_string(),
-            models_url: None,
-            models_config_url: None,
-            config_headers: BTreeMap::new(),
-            force_stream: false,
-        },
-        ProviderPreset {
             id: "antigravity".to_string(),
             name: "Antigravity (Google Cloud Code — 研究用小号)".to_string(),
             chat_completions_url:

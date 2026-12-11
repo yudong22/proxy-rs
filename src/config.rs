@@ -139,9 +139,7 @@ impl Config {
         let upstream_urls = Self::parse_upstream_urls(&chat_url)?;
 
         let preset = settings.models_preset();
-        let models_flavor = if preset.id == "doubao-work" {
-            ModelsFlavor::Doubao
-        } else if preset.id == "antigravity" {
+        let models_flavor = if preset.id == "antigravity" {
             ModelsFlavor::Antigravity
         } else if preset.models_config_url.is_some() {
             ModelsFlavor::WorkBuddyConfig

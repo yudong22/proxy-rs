@@ -186,10 +186,6 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
             let prompt = opt_str(&args, "prompt");
             admin::test(&channel, &id, model.as_deref(), prompt.as_deref()).await
         }
-        "channels_account_checkin" => {
-            let id = req_str(&args, "id")?;
-            crate::channels::batch::doubao_checkin(&id).await
-        }
         // Channel-scoped model list + connectivity probe, driven by the
         // channel picker in 渠道账号管理 (so selecting a provider fetches *
         // that* provider's models / tests its connection).
@@ -201,38 +197,6 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
             let channel = req_str(&args, "channel")?;
             admin::test_connection(&channel).await
         }
-        // ── Doubao scan-QR login ────────────────────────────────────────
-        "channels_qr_start" => state.doubao_qr.start().await,
-        "channels_qr_poll" => {
-            let id = req_str(&args, "id")?;
-            match state.doubao_qr.poll(&id).await {
-                Ok(out) => {
-                    if out.get("status").and_then(Value::as_str) == Some("confirmed") {
-                        state.pool.reload_from_store().await;
-                        state
-                            .logs
-                            .push("INFO", "豆包扫码登录成功并保存账号".to_string())
-                            .await;
-                    }
-                    Ok(out)
-                }
-                Err(e) => {
-                    // Log the real failure to proxy.log so a failed scan is
-                    // diagnosable without a debug build; the UI also shows it.
-                    state
-                        .logs
-                        .push("ERROR", format!("豆包扫码登录失败: {e}"))
-                        .await;
-                    Err(e)
-                }
-            }
-        }
-        "channels_qr_cancel" => {
-            let id = req_str(&args, "id")?;
-            state.doubao_qr.cancel(&id);
-            Ok(json!({ "ok": true }))
-        }
-
         // ── Identity pool ───────────────────────────────────────────────
         "wb_credentials_list" => admin::credentials_list(&state.pool).await,
         "api_keys_list" => admin::api_keys_list(),
@@ -417,33 +381,23 @@ pub async fn dispatch(state: &Arc<AdminState>, command: &str, args: &Value) -> R
         // ── Account maintenance ─────────────────────────────────────────
         "wb_checkin_all" => {
             let client = reqwest::Client::new();
-            // One cross-provider run: WorkBuddy batch + Doubao daily sign-in.
-            let combined = crate::channels::batch::batch_checkin_all(&client).await;
-            state.logs.push("INFO", combined.summary.clone()).await;
-            // Doubao rows, appended to the WorkBuddy detail rows so the modal
-            // lists every account from one unified run.
-            let mut details = combined.wb_details.clone();
-            for row in &combined.doubao_details {
-                let st = match row.status.as_str() {
-                    "success" => crate::workbuddy_auth::CheckinStatus::Success,
-                    "already_checked_in" => crate::workbuddy_auth::CheckinStatus::AlreadyCheckedIn,
-                    "skipped" => continue, // no campaign on this account
-                    _ => crate::workbuddy_auth::CheckinStatus::Failed,
-                };
-                details.push(crate::workbuddy_auth::CheckinResult {
-                    id: row.id.clone(),
-                    label: row.label.clone(),
-                    status: st,
-                    message: row.message.clone(),
-                    raw: None,
-                });
-            }
+            let report = crate::workbuddy_auth::batch_claim_daily_checkin_forced(&client).await;
+            state
+                .logs
+                .push(
+                    "INFO",
+                    format!(
+                        "定时打卡完成: 共 {} 个账号，成功 {} 个，已打卡 {} 个，失败 {} 个",
+                        report.total, report.success, report.already_checked_in, report.failed
+                    ),
+                )
+                .await;
             Ok(json!({
-                "total": combined.total,
-                "success": combined.success,
-                "already_checked_in": combined.already,
-                "failed": combined.failed,
-                "details": details,
+                "total": report.total,
+                "success": report.success,
+                "already_checked_in": report.already_checked_in,
+                "failed": report.failed,
+                "details": report.details,
             }))
         }
         "wb_checkin_single" => {
@@ -1079,7 +1033,7 @@ async fn apply_codex_config(bound_port: u16) -> Result<Value> {
         bail!("上游 {} 未返回任何模型，未改动 Codex 配置", preset.id);
     }
     // Include Antigravity models (prefixed `antigravity/`) when that pool has an
-    // account. Doubao is deliberately not offered here (see ops_dsh.rs).
+    // account.
     models.extend(crate::admin::antigravity_gui_models().await);
     let (catalog_path, config_path) = crate::codex_config::write_catalog(&models, &config_path)
         .map_err(|e| anyhow!("写入 Codex 配置失败: {e}"))?;

@@ -1,79 +1,14 @@
-//! Persistence for channel-discovered credentials and the import preview gate.
+//! The import preview gate for channel discovery.
 //!
 //! WorkBuddy credentials stay in `workbuddy-credentials.json` — that store is
-//! already shared with the identity pool, refresh scheduler and pool transfer.
-//! Doubao credentials live in their own `channel-credentials.json` so a new
-//! identity kind cannot perturb WorkBuddy's headers, refresh or check-in logic.
+//! already shared with the identity pool, refresh scheduler and pool transfer,
+//! so there is nothing channel-specific to persist here.
 
-use super::DoubaoCredential;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Where Doubao Work credentials are stored, next to the other state files.
-pub fn channel_credentials_path() -> PathBuf {
-    crate::settings::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("channel-credentials.json")
-}
-
-/// Load all Doubao credentials. A missing or corrupt file is an empty store.
-pub fn load_doubao_credentials() -> Vec<DoubaoCredential> {
-    let Ok(text) = std::fs::read_to_string(channel_credentials_path()) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-/// Persist Doubao credentials with 0600 permissions (they hold live tokens).
-pub fn save_doubao_credentials(items: &[DoubaoCredential]) -> anyhow::Result<()> {
-    let path = channel_credentials_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let text = serde_json::to_string_pretty(items)?;
-    std::fs::write(&path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
-/// Find a Doubao credential by id.
-pub fn find_doubao(id: &str) -> Option<DoubaoCredential> {
-    load_doubao_credentials().into_iter().find(|c| c.id == id)
-}
-
-/// Upsert by id (derived from uid), so re-scanning is idempotent.
-pub fn upsert_doubao(credential: DoubaoCredential) -> anyhow::Result<bool> {
-    let mut items = load_doubao_credentials();
-    if let Some(slot) = items.iter_mut().find(|c| c.id == credential.id) {
-        *slot = credential;
-        save_doubao_credentials(&items)?;
-        Ok(false) // updated
-    } else {
-        items.push(credential);
-        save_doubao_credentials(&items)?;
-        Ok(true) // imported
-    }
-}
-
-/// Remove a Doubao credential by id.
-pub fn delete_doubao(id: &str) -> anyhow::Result<bool> {
-    let mut items = load_doubao_credentials();
-    let before = items.len();
-    items.retain(|c| c.id != id);
-    if items.len() == before {
-        return Ok(false);
-    }
-    save_doubao_credentials(&items)?;
-    Ok(true)
-}
 
 // ── Import preview gate ────────────────────────────────────────────────
 //

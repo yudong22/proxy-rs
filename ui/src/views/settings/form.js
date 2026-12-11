@@ -161,9 +161,6 @@ export function renderSettings() {
       <button type="button" class="btn btn-small btn-primary" id="btn-wb-qrcode">
         📱 扫码添加账号
       </button>
-      <button type="button" class="btn btn-small" id="btn-channel-qr" title="用豆包 App 扫码登录并加入账号（无需桌面客户端）">
-        📱 豆包扫码登录
-      </button>
       <button type="button" class="btn btn-small" id="btn-ag-login"
         title="生成 Google 授权链接，登录后自动回填 Antigravity 账号">
         🔗 添加 Antigravity
@@ -265,7 +262,7 @@ export function renderSettings() {
       <input type="text" id="channel-auth-dir" class="log-input" placeholder="可选：自定义登录文件/目录路径">
     </div>
     <div id="channel-detected" class="channel-detected"></div>
-    <p class="hint">导入的豆包账号已合并到上方「身份池」统一显示与管理（带「豆包」标签）。</p>
+    <p class="hint">导入的账号已合并到上方「身份池」统一显示与管理（带来源标签）。</p>
   `);
 
   root.innerHTML = html`

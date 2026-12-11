@@ -123,9 +123,9 @@ pub async fn refresh_antigravity_account(client: &reqwest::Client, id: &str) -> 
 
 /// Fetch the live model list through a usable account, in the account pool.
 ///
-/// Mirrors `ops_channels::fetch_models` for Doubao: prefer a live account, fall
-/// back to the curated static ladder so the picker is never empty. Every id is
-/// prefixed with `antigravity/` — the gateway routes on that prefix.
+/// Prefers a live account, falling back to the curated static ladder so the
+/// picker is never empty. Every id is prefixed with `antigravity/` — the gateway
+/// routes on that prefix.
 pub async fn fetch_antigravity_models(client: &reqwest::Client) -> Result<Value> {
     let mut cred = crate::antigravity::ordered()
         .into_iter()

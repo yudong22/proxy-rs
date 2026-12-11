@@ -1,6 +1,6 @@
 [package]
 name = "proxy-rs"
-version = "3.13.2"
+version = "3.13.3"
 edition = "2021"
 authors = [
     "yudong22 (孙东) <3cking@163.com>",
@@ -29,10 +29,8 @@ tokio-util = "0.7"
 # Web framework
 axum = { version = "0.7", features = ["http2"] }
 
-# HTTP client. `cookies` enables a per-client `cookie::Jar` the Doubao QR
-# passport flow needs (cookies must persist across get_qrcode → check_qrconnect
-# → redirect → account/info → /chat on the same session client).
-reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "cookies"], default-features = false }
+# HTTP client.
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -99,20 +97,8 @@ walkdir = "2"
 # still has to be declared to be legal.
 sha2 = "0.10"
 
-# Read-only LevelDB block reader for the Doubao Work login-state scanner
-# (`src/channels/doubao.rs`). Chromium stores `msToken` in Snappy-compressed
-# LevelDB blocks; `snap` is the pure-Rust Snappy decoder.
-snap = "1"
 # Random preview tokens for the channel import gate (`src/channels/store.rs`).
 rand = "0.9"
-# Chromium Safe Storage cookie decryption on macOS: PBKDF2-HMAC-SHA1 derives a
-# 16-byte AES key ("saltysalt", 1003 iters) and the `v10` blob is AES-128-CBC.
-# Pure Rust, consistent with the release profile's no-C-toolchain constraint.
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-hmac = "0.12"
-sha1 = "0.10"
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
 
 [profile.release]
 opt-level = "z"        # Optimize for size

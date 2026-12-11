@@ -60,15 +60,6 @@ pub struct ImportPreview {
     pub client_accounts_unchanged: usize,
     #[serde(default)]
     pub client_accounts_removed: usize,
-    /// Doubao Work login states in the bundle / affected by this import.
-    #[serde(default)]
-    pub doubao_credentials_total: usize,
-    #[serde(default)]
-    pub doubao_credentials_added: usize,
-    #[serde(default)]
-    pub doubao_credentials_updated: usize,
-    #[serde(default)]
-    pub doubao_credentials_removed: usize,
     /// The default identity that will be in force after the import, or empty
     /// for "no explicit default (first usable wins)".
     pub default_identity_applied: String,
@@ -85,7 +76,6 @@ pub struct ImportPreview {
 struct PlannedState {
     credentials: Vec<WorkBuddyCredential>,
     api_keys: Vec<ApiKeyEntry>,
-    doubao_credentials: Vec<crate::channels::DoubaoCredential>,
     client_accounts: Vec<crate::client_accounts::ClientAccount>,
     prefs: PoolPreferences,
     /// Explicit legacy pointers (`default_credential_id` / `default_key_id`).
@@ -152,7 +142,6 @@ fn decode(text: &str, passphrase: Option<&str>) -> Result<Decoded> {
                 preferences: bundle.preferences.clone().unwrap_or_default(),
                 credentials: bundle.credentials.clone(),
                 api_keys: bundle.api_keys.clone(),
-                doubao_credentials: bundle.doubao_credentials.clone(),
                 client_accounts: bundle.client_accounts.clone(),
             },
             false,
@@ -466,31 +455,6 @@ fn plan(decoded: &Decoded, mode: ImportMode) -> Result<(ImportPreview, PlannedSt
         }
     }
 
-    // Doubao Work login states: matched by id (derived from uid), like keys.
-    let mut doubao_credentials: Vec<crate::channels::DoubaoCredential> = match mode {
-        ImportMode::Merge => crate::channels::load_doubao_credentials(),
-        ImportMode::Replace => Vec::new(),
-    };
-    let doubao_removed = if mode == ImportMode::Replace {
-        doubao_credentials.len()
-    } else {
-        0
-    };
-    let mut doubao_added = 0;
-    let mut doubao_updated = 0;
-    for incoming in &payload.doubao_credentials {
-        match doubao_credentials.iter_mut().find(|c| c.id == incoming.id) {
-            Some(slot) => {
-                *slot = incoming.clone();
-                doubao_updated += 1;
-            }
-            None => {
-                doubao_credentials.push(incoming.clone());
-                doubao_added += 1;
-            }
-        }
-    }
-
     let credentials_removed = match mode {
         ImportMode::Replace => local_creds.len(),
         ImportMode::Merge => 0,
@@ -582,10 +546,6 @@ fn plan(decoded: &Decoded, mode: ImportMode) -> Result<(ImportPreview, PlannedSt
         client_accounts_updated,
         client_accounts_unchanged,
         client_accounts_removed,
-        doubao_credentials_total: payload.doubao_credentials.len(),
-        doubao_credentials_added: doubao_added,
-        doubao_credentials_updated: doubao_updated,
-        doubao_credentials_removed: doubao_removed,
         default_identity_applied: prefs.default_identity_id.clone(),
         default_identity_dropped,
         checkin_enabled: payload.preferences.daily_checkin_enabled,
@@ -596,7 +556,6 @@ fn plan(decoded: &Decoded, mode: ImportMode) -> Result<(ImportPreview, PlannedSt
     let state = PlannedState {
         credentials,
         api_keys,
-        doubao_credentials,
         client_accounts,
         prefs,
         clear_legacy_defaults: mode == ImportMode::Replace,
@@ -676,13 +635,6 @@ fn commit(state: &PlannedState) -> Result<()> {
         true,
     )?;
     write_json_atomic(&workbuddy_auth::api_keys_path(), &state.api_keys, true)?;
-    // Doubao Work login states live in their own store; written alongside the
-    // WorkBuddy pools so a transfer migrates every imported channel.
-    write_json_atomic(
-        &crate::channels::channel_credentials_path(),
-        &state.doubao_credentials,
-        true,
-    )?;
     // Client accounts are written last: they are the newest store, so an
     // interrupted import leaves the two long-standing pools consistent first.
     write_json_atomic(

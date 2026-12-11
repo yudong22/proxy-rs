@@ -195,7 +195,6 @@ pub(crate) fn start_console_listener(ctx: Arc<AppContext>) {
             client: ctx.client.clone(),
             desktop: true,
             growth_progress: ctx.growth_progress.clone(),
-            doubao_qr: Arc::new(Default::default()),
         });
         let router = proxy_rs::admin_routes::build_admin_router(admin_state.clone())
             .merge(proxy_rs::console::build_console_router(admin_state));

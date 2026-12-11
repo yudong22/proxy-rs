@@ -9,7 +9,6 @@ import { invoke } from '../../../core/ipc.js';
 import { toast } from '../../../components/toast.js';
 import { loadChannelPicker, renderDetected, renderAccounts } from './discover.js';
 import { initAccountActions } from './accounts.js';
-import { startDoubaoQrLogin } from './qr-login.js';
 import { renderIdentityPool } from '../credential-pool.js';
 
 export async function initChannels() {
@@ -19,9 +18,6 @@ export async function initChannels() {
 }
 
 function initButtons() {
-  $('#btn-channel-qr')?.addEventListener('click', () => {
-    void startDoubaoQrLogin();
-  });
   $('#btn-channel-models')?.addEventListener('click', () => {
     void fetchChannelModels();
   });
@@ -99,15 +95,11 @@ async function fetchChannelModels() {
         const name = m.name && m.name !== m.id ? ` <small>(${m.name})</small>` : '';
         return html`<span class="model-chip" role="button" tabindex="0" title="点击复制模型名" data-model="${m.id}">${raw(`${m.id}${name}${ratio}${badge}`)}</span>`;
       }).join('');
-      // Build one HTML fragment and assign once. Concatenating a `raw()`
-      // (Raw object) with a string stringifies it to "[object Object]".
-      const noteHtml = res?.source === 'builtin'
-        ? '<div class="hint">当前无可用账号，显示内置模型清单（倍率可能不是最新）。</div>'
-        : '';
-      container.innerHTML = html`${raw(noteHtml + chips)}`;
-      // Chips are copyable: the id (e.g. `doubao/seed-lite-7b`) is exactly what
-      // the client / DSH / Codex config expects, so one click puts it on the
-      // clipboard.
+      // Build one HTML fragment and assign once: concatenating a `raw()` (Raw
+      // object) with a string stringifies it to "[object Object]".
+      container.innerHTML = html`${raw(chips)}`;
+      // Chips are copyable: the id is exactly what the client / DSH / Codex
+      // config expects, so one click puts it on the clipboard.
       container.querySelectorAll('.model-chip[data-model]').forEach(chip => {
         chip.addEventListener('click', () => copyModelId(chip.dataset.model));
       });
@@ -182,6 +174,6 @@ export async function refreshAccounts() {
     toast('账号列表加载失败: ' + e, 'error');
   }
   // Imported accounts now live in the merged 身份池; repaint it so a fresh
-  // Doubao import (or scan) shows up there immediately.
+  // import (or scan) shows up there immediately.
   void renderIdentityPool();
 }

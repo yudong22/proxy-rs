@@ -2737,29 +2737,3 @@ async fn a_normal_turn_is_never_intercepted() {
         );
     }
 }
-
-/// A Doubao login state authenticates with `Bearer <msToken>` plus the stored
-/// session cookies, and must never emit `x-api-key` or a WorkBuddy fingerprint.
-#[test]
-fn doubao_auth_emits_bearer_and_cookies_only() {
-    let cred = crate::channels::DoubaoCredential {
-        id: "db-test".into(),
-        ms_token: "ms-token-value".into(),
-        cookies: vec![
-            crate::channels::DoubaoCookie {
-                name: "sid_tt".into(),
-                value: "sess".into(),
-                domain: ".doubao.com".into(),
-            },
-        ],
-        ..Default::default()
-    };
-    let headers = crate::proxy::doubao_auth_headers(&cred);
-    assert_eq!(
-        headers.get("authorization").unwrap(),
-        "Bearer ms-token-value"
-    );
-    assert_eq!(headers.get("cookie").unwrap(), "sid_tt=sess");
-    assert!(headers.get("x-api-key").is_none(), "no api-key for a login state");
-    assert!(headers.get("x-codebuddy-request").is_none(), "no WorkBuddy fingerprint");
-}

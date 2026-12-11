@@ -53,8 +53,7 @@ pub struct AntigravityCredential {
     #[serde(default)]
     pub last_refresh_at_ms: Option<i64>,
     /// Lowest `remainingFraction` from `retrieveUserQuota`, cached by the
-    /// account-pool quota refresh (the Antigravity analogue of WorkBuddy points
-    /// and Doubao's `quota_remaining`).
+    /// account-pool quota refresh (the Antigravity analogue of WorkBuddy points).
     #[serde(default)]
     pub quota_remaining: Option<f64>,
     /// Epoch ms of the last successful quota read.

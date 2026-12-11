@@ -148,10 +148,6 @@ pub struct AdminState {
     /// replacement. Writers append during a run; the reader takes-and-clears.
     /// Empty in steady state.
     pub growth_progress: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-    /// In-flight Doubao scan-QR login sessions (each owns a cookie-jar client).
-    /// Held here so the RPC poll arms share one store; the raw login values
-    /// never leave the server (the UI only sees status + the QR image).
-    pub doubao_qr: Arc<crate::channels::doubao_login::QrSessions>,
 }
 
 /// The identity currently in force, for the overview header's three cards.

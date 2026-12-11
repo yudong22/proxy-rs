@@ -30,11 +30,9 @@ export function initPoolControls() {
       btn.textContent = '⏳ 刷新中...';
     }
     try {
-      const res = await invoke('wb_refresh_points');
+      await invoke('wb_refresh_points');
       await renderIdentityPool();
-      const d = res?.doubao;
-      const doubaoTxt = d && d.total ? `；豆包账号 ${d.total} 个，${d.ok} 个可用` : '';
-      showWbStatus(`已刷新全部身份的剩余积分（账号 + 密钥）${doubaoTxt}`);
+      showWbStatus('已刷新全部身份的剩余积分（账号 + 密钥）');
     } catch (e) {
       showWbStatus('刷新积分失败: ' + e, true);
     } finally {

@@ -2,8 +2,8 @@
 //!
 //! Both operations use the same `v1internal` gateway as generation, with the
 //! account's own OAuth token and cached project id — the analogue of
-//! WorkBuddy's point refresh and Doubao's quota probe, but keyed by
-//! `remainingFraction` instead of a currency amount.
+//! WorkBuddy's point refresh, but keyed by `remainingFraction` instead of a
+//! currency amount.
 
 use super::AntigravityCredential;
 use anyhow::Result;
@@ -112,8 +112,8 @@ pub async fn fetch_quota(client: &reqwest::Client, cred: &AntigravityCredential)
 /// Refresh one account's cached quota: store the minimum `remainingFraction`
 /// across all buckets as `quota_remaining`, plus the fetch timestamp.
 ///
-/// Mirrors Doubao's `quota_remaining` field so the pool table can render the
-/// same chip. Returns the stored fraction.
+/// Stored as `quota_remaining` so the pool table can render a quota chip.
+/// Returns the stored fraction.
 pub async fn refresh_quota(
     client: &reqwest::Client,
     cred: &mut AntigravityCredential,
@@ -145,7 +145,7 @@ async fn apply_quota(
 }
 
 /// Refresh every enabled account's quota, persisting each result. Returns a
-/// report shaped like Doubao's, so the pool-wide refresh can log one line.
+/// report so the pool-wide refresh can log one line.
 pub async fn refresh_all_quotas(client: &reqwest::Client) -> QuotaRefreshReport {
     let mut report = QuotaRefreshReport::default();
     let mut items = super::load_credentials();

@@ -88,7 +88,6 @@ fn test_state() -> Arc<AdminState> {
         client: reqwest::Client::new(),
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     })
 }
 

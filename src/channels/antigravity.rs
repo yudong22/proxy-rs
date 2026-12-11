@@ -6,11 +6,10 @@
 //! already speaks — so the existing flavor pipeline (Anthropic / Responses /
 //! Chat) and stats work unchanged.
 //!
-//! The upstream is Google's Cloud Code gateway, not OpenAI, so this module —
-//! like [`crate::channels::doubao_chat`] — owns the wire details (headers, the
-//! `{response:…}` SSE wrapper) and yields either a whole response or a lazy
-//! stream of complete OpenAI SSE frames (`data: {...}\n\n`, ending `data:
-//! [DONE]`).
+//! The upstream is Google's Cloud Code gateway, not OpenAI, so this module owns
+//! the wire details (headers, the `{response:…}` SSE wrapper) and yields either
+//! a whole response or a lazy stream of complete OpenAI SSE frames
+//! (`data: {...}\n\n`, ending `data: [DONE]`).
 
 use crate::antigravity::AntigravityCredential;
 use crate::models::openai;

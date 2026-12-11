@@ -5,9 +5,8 @@
 //! store and the preview gate, not the HTTP shaping:
 //!
 //! * import only accepts paths that a *recent* discovery produced,
-//! * re-importing the same account updates instead of duplicating,
-//! * toggle / delete mutate the persisted store,
-//! * a scan of a directory with no credentials is an honest empty result.
+//! * a scan of a directory with no credentials is an honest empty result,
+//! * the picker only offers the channels the gateway actually serves.
 
 use proxy_rs::channels;
 use proxy_rs::settings;
@@ -32,33 +31,11 @@ fn isolate(name: &str) -> Isolated {
 }
 
 #[test]
-fn doubao_import_is_gated_by_the_preview_token() {
-    let iso = isolate("doubao-gate");
+fn import_is_gated_by_the_preview_token() {
+    let iso = isolate("wb-gate");
     // No discovery has run: any import must be refused.
-    let err = proxy_rs::admin::import("doubao", "forged-token", &["/nope".into()]);
+    let err = proxy_rs::admin::import("workbuddy", "forged-token", &["/nope".into()]);
     assert!(err.is_err(), "import without a real discovery must fail");
-    drop(iso);
-}
-
-/// 一键导入 passes no explicit paths. After a discovery whose preview covers
-/// the importable rows, an empty-paths import must resolve to those rows (not
-/// a silent "导入 0"). Uses the real Doubao discovery on this machine, so it is
-/// only meaningful when a valid login exists — we assert the mechanism, not the
-/// machine's state.
-#[test]
-fn empty_paths_import_resolves_all_previewed_rows() {
-    let iso = isolate("import-all");
-    let result = channels::doubao::discover();
-    if result.importable_count == 0 {
-        // Nothing to import on this machine: the gate must refuse cleanly, not
-        // pretend to import zero.
-        drop(iso);
-        return;
-    }
-    let out = proxy_rs::admin::import("doubao", &result.preview_token, &[]).unwrap();
-    let imported = out.get("imported").and_then(|v| v.as_u64()).unwrap_or(0);
-    let updated = out.get("updated").and_then(|v| v.as_u64()).unwrap_or(0);
-    assert!(imported + updated >= 1, "empty-paths import should import the rows: {out}");
     drop(iso);
 }
 
@@ -75,73 +52,20 @@ fn workbuddy_scan_of_empty_dir_reports_nothing() {
 }
 
 #[test]
-fn doubao_store_round_trips_and_toggles() {
-    let iso = isolate("doubao-store");
-    let cred = channels::DoubaoCredential {
-        id: channels::DoubaoCredential::id_for("uid-123"),
-        label: "test".into(),
-        ms_token: "tok".into(),
-        cookies: vec![],
-        uid: "uid-123".into(),
-        nickname: "n".into(),
-        sec_user_id: String::new(),
-        web_id: String::new(),
-        enabled: true,
-        cooldown_until_ms: None,
-        last_error: String::new(),
-        created_at_ms: 0,
-        quota_remaining: None,
-        quota_total: None,
-        last_checkin_date: String::new(),
-    };
-    let imported = channels::upsert_doubao(cred.clone()).unwrap();
-    assert!(imported, "first upsert is an import");
-    assert_eq!(channels::load_doubao_credentials().len(), 1);
-
-    // Toggle off via the admin op.
-    proxy_rs::admin::toggle("doubao", &cred.id, false).unwrap();
-    let found = channels::find_doubao(&cred.id).unwrap();
-    assert!(!found.enabled);
-
-    // Delete.
-    proxy_rs::admin::delete("doubao", &cred.id).unwrap();
-    assert!(channels::find_doubao(&cred.id).is_none());
-    drop(iso);
-}
-
-#[test]
-fn channel_list_names_both_providers() {
+fn channel_list_names_workbuddy() {
     let ids: Vec<String> = channels::channel_info().into_iter().map(|c| c.id).collect();
-    assert!(ids.contains(&"workbuddy".to_string()));
-    assert!(ids.contains(&"doubao".to_string()));
+    assert_eq!(ids, vec!["workbuddy".to_string()]);
 }
 
-/// The channel picker drives model discovery: Doubao has no OpenAI `/models`,
-/// so it reads the live model menu through an account, falling back to a
-/// built-in list. Either way the result is non-empty and carries the default
-/// DeepSeek key the chat bridge maps to.
-#[tokio::test]
-async fn doubao_channel_returns_models_with_the_default_key() {
-    let iso = isolate("doubao-models");
-    let out = proxy_rs::admin::fetch_models("doubao").await.unwrap();
-    let models = out.get("models").and_then(|m| m.as_array()).unwrap();
-    assert!(!models.is_empty(), "doubao must return a model list: {out}");
-    assert!(
-        models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some("doubao/person-deepseek-v4-1-flash-261017")),
-        "the default DeepSeek key must be present: {out}"
-    );
-    drop(iso);
-}
+/// An unknown channel id is rejected instead of silently falling back to a
+/// channel the build no longer has.
+#[test]
+fn unknown_channel_is_rejected() {
+    let err = proxy_rs::admin::discover("doubao", None);
+    assert!(err.is_err(), "an unknown channel must not be discovered");
 
-/// With an empty Doubao pool, the connectivity probe is an honest "no usable
-/// account" rather than a panic or a bare error.
-#[tokio::test]
-async fn doubao_connection_reports_no_account_without_a_pool() {
-    let iso = isolate("doubao-conn-empty");
-    let out = proxy_rs::admin::test_connection("doubao").await.unwrap();
-    assert_eq!(out.get("ok").and_then(|v| v.as_bool()), Some(false));
-    assert!(out.get("detail").and_then(|v| v.as_str()).unwrap_or("").contains("没有可用账号"));
-    drop(iso);
+    let err = proxy_rs::admin::accounts("doubao");
+    assert!(err.is_err(), "an unknown channel must not list accounts");
 }
 
 // Silence the unused-import warning when this file is compiled alone.

@@ -36,18 +36,13 @@ export async function renderIdentityPool() {
   const listEl = $('#wb-identity-list');
   if (!listEl) return;
   try {
-    const [credsRes, keysRes, doubaoRes, agRes] = await Promise.all([
+    const [credsRes, keysRes, agRes] = await Promise.all([
       invoke('wb_credentials_list'),
       invoke('api_keys_list'),
-      // Doubao accounts live in their own store/channel; shown here merged
-      // (display-only) so the first 账号池 row is the one place to see every
-      // auto-login account, tagged by source.
-      invoke('channels_accounts_list', { channel: 'doubao' }).catch(() => ({ accounts: [] })),
-      // Antigravity accounts likewise live in their own store; merged here so
-      // the identity pool is the single place to manage them.
+      // Antigravity accounts live in their own store; merged here so the
+      // identity pool is the single place to manage them.
       invoke('ag_accounts_list').catch(() => ({ accounts: [] })),
     ]);
-    const doubaoAccounts = doubaoRes?.accounts || [];
     const agAccounts = agRes?.accounts || [];
     const creds = credsRes?.credentials || [];
     const keys = keysRes?.keys || [];
@@ -64,7 +59,7 @@ export async function renderIdentityPool() {
       || '';
     const effDefault = defaultIdentityId || proxyRsEffectiveDefault(creds, keys);
 
-    const hasAny = creds.length || keys.length || doubaoAccounts.length || agAccounts.length;
+    const hasAny = creds.length || keys.length || agAccounts.length;
 
     // Keep the unified default-identity selector in sync. The first two options
     // (fallback, and "no account pool") are static; the rest are every identity
@@ -213,50 +208,8 @@ export async function renderIdentityPool() {
     ];
     listEl.innerHTML = orderedIds.map((id) => rowsById.get(id)).join('');
 
-    // Doubao accounts: display-only merge into the same 账号池. They are NOT
-    // part of the WorkBuddy failover order (no drag, no 默认身份), because the
-    // Doubao bridge uses its own first-usable account; the row is just where
-    // you see and manage them next to the WorkBuddy identities.
-    if (doubaoAccounts.length) {
-      const doubaoRows = doubaoAccounts.map((a) => {
-        const enabled = Boolean(a.enabled);
-        const statePill = enabled
-          ? raw('<span class="badge-pill wb-state-pill wb-state-ok">已启用</span>')
-          : raw('<span class="badge-pill wb-state-pill wb-state-disabled">已禁用</span>');
-        const typePill = raw('<span class="badge-pill wb-type-pill wb-type-doubao">豆包</span>');
-        const quotaChip = a.quota_remaining != null
-          ? raw(`<span class="wb-points" title="剩余额度 / 总额度">🎫 ${Math.round(a.quota_remaining)}${a.quota_total != null ? '/' + Math.round(a.quota_total) : ''}</span>`)
-          : raw('<span class="wb-points hint" title="点「刷新积分」获取">🎫 未刷新</span>');
-        const checkedToday = a.last_checkin_date && a.last_checkin_date === todayStr();
-        const checkinNote = checkedToday ? raw('<span class="wb-checkin-note">今日已打卡</span>') : '';
-        return html`<div class="wb-credential-row" data-doubao-row="${a.id}">
-          <span class="wb-drag-handle" aria-hidden="true">·</span>
-          <div class="wb-credential-main">
-            ${typePill}
-            <span class="wb-credential-label">${a.nickname || a.uid || a.id}</span>
-            ${statePill}
-            ${a.last_error ? raw(`<span class="badge-pill wb-relogin-pill" title="${a.last_error}">异常</span>`) : ''}
-            ${quotaChip}
-            ${checkinNote}
-            <span class="wb-credential-id mono">${a.uid || a.id}</span>
-          </div>
-          <div class="wb-credential-actions">
-            <button type="button" class="btn btn-small" data-doubao-quota="${a.id}" title="刷新此账号的剩余额度（豆包）">刷新积分</button>
-            <button type="button" class="btn btn-small" data-doubao-checkin="${a.id}" title="为此账号每日打卡领额度（从容开工）">打卡</button>
-            <button type="button" class="btn btn-small" data-doubao-test="${a.id}">测试</button>
-            <button type="button" class="btn btn-small" data-doubao-toggle="${a.id}" data-enabled="${enabled ? '1' : '0'}">
-              ${enabled ? '禁用' : '启用'}
-            </button>
-            <button type="button" class="btn btn-small btn-danger" data-doubao-delete="${a.id}">删除</button>
-          </div>
-        </div>`;
-      }).join('');
-      const header = html`<div class="wb-pool-source-sep"><span class="badge-pill wb-type-pill wb-type-doubao">豆包</span> 豆包工作账号（独立池，走豆包桥）</div>`;
-      listEl.innerHTML += header + doubaoRows;
-    }
-
-    // Antigravity accounts: merged the same way as Doubao — visible and
-    // manageable in the identity pool, but outside the WorkBuddy failover order
+    // Antigravity accounts: merged display-only into the same 账号池 — visible
+    // and manageable in the identity pool, but outside the WorkBuddy failover order
     // (its own pool selects accounts by usability).
     if (agAccounts.length) {
       const agRows = agAccounts.map((a) => {
@@ -468,82 +421,6 @@ export async function renderIdentityPool() {
           showWbStatus('密钥已删除');
         } catch (e) {
           showWbStatus('删除失败: ' + e, true);
-        }
-      });
-    }
-
-    // Doubao account row actions (channel-scoped commands).
-    for (const btn of listEl.querySelectorAll('[data-doubao-toggle]')) {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.doubaoToggle;
-        const enable = btn.dataset.enabled !== '1';
-        try {
-          await invoke('channels_account_toggle', { channel: 'doubao', id, enabled: enable });
-          await renderIdentityPool();
-        } catch (e) {
-          showWbStatus('操作失败: ' + e, true);
-        }
-      });
-    }
-    for (const btn of listEl.querySelectorAll('[data-doubao-delete]')) {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.doubaoDelete;
-        try {
-          await invoke('channels_account_delete', { channel: 'doubao', id });
-          await renderIdentityPool();
-          showWbStatus('豆包账号已删除');
-        } catch (e) {
-          showWbStatus('删除失败: ' + e, true);
-        }
-      });
-    }
-    for (const btn of listEl.querySelectorAll('[data-doubao-test]')) {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.doubaoTest;
-        btn.disabled = true;
-        try {
-          const out = await invoke('channels_account_test', { channel: 'doubao', id });
-          toast(out?.ok ? '测试成功' : `测试失败: ${out?.message || out?.status || ''}`, out?.ok ? 'ok' : 'error');
-        } catch (e) {
-          toast('测试失败: ' + e, 'error');
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    }
-    for (const btn of listEl.querySelectorAll('[data-doubao-quota]')) {
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        btn.textContent = '...';
-        try {
-          // The pool-wide refresh validates + reads quota for every Doubao
-          // account; a single row's refresh reuses it (small pools).
-          await invoke('wb_refresh_points');
-          await renderIdentityPool();
-          showWbStatus('已刷新豆包额度');
-        } catch (e) {
-          showWbStatus('刷新积分失败: ' + e, true);
-          btn.disabled = false;
-          btn.textContent = '刷新积分';
-        }
-      });
-    }
-    for (const btn of listEl.querySelectorAll('[data-doubao-checkin]')) {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.doubaoCheckin;
-        btn.disabled = true;
-        btn.textContent = '...';
-        try {
-          const out = await invoke('channels_account_checkin', { id });
-          const st = out?.status;
-          const ok = st === 'success' || st === 'already' || st === 'manual_required';
-          toast(out?.message || st, ok ? 'ok' : 'error');
-          await renderIdentityPool();
-        } catch (e) {
-          toast('打卡失败: ' + e, 'error');
-        } finally {
-          btn.disabled = false;
-          btn.textContent = '打卡';
         }
       });
     }

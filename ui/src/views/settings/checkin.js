@@ -20,7 +20,7 @@ export async function triggerBatchCheckin() {
     // not stop a run the user explicitly asked for.
     const report = await invoke('wb_checkin_all', { force: true });
     if (report.total === 0) {
-      toast('账号池中没有已启用的账号（WorkBuddy / 豆包）', 'error');
+      toast('账号池中没有已启用的账号', 'error');
       return;
     }
 

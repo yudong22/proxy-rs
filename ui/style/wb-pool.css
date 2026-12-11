@@ -212,19 +212,13 @@
   border: 1px solid var(--identity-key-border);
 }
 
-.wb-type-doubao {
-  background: var(--identity-doubao-tint);
-  color: var(--identity-doubao);
-  border: 1px solid var(--identity-doubao-border);
-}
-
 .wb-type-antigravity {
   background: var(--identity-antigravity-tint);
   color: var(--identity-antigravity);
   border: 1px solid var(--identity-antigravity-border);
 }
 
-/* Separator introducing the Doubao block within the merged 账号池. */
+/* Separator introducing an extra provider block within the merged 账号池. */
 .wb-pool-source-sep {
   display: flex;
   align-items: center;

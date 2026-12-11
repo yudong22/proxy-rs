@@ -75,13 +75,8 @@
   --identity-key-tint: rgba(168, 85, 247, .15);
   --identity-key: #9333ea;
   --identity-key-border: rgba(168, 85, 247, .35);
-  /* Doubao accounts are a distinct source from WorkBuddy; a blue marker keeps
-     it distinguishable from the green account pill and purple key pill. */
-  --identity-doubao-tint: rgba(59, 130, 246, .15);
-  --identity-doubao: #2563eb;
-  --identity-doubao-border: rgba(59, 130, 246, .35);
   /* Antigravity is a third source; amber keeps it distinct from the green
-     account pill, purple key pill and blue Doubao pill. */
+     account pill and purple key pill. */
   --identity-antigravity-tint: rgba(245, 158, 11, .15);
   --identity-antigravity: #b45309;
   --identity-antigravity-border: rgba(245, 158, 11, .38);
@@ -179,9 +174,6 @@
     --identity-key-tint: rgba(191, 128, 255, .18);
     --identity-key: #c084fc;
     --identity-key-border: rgba(191, 128, 255, .42);
-    --identity-doubao-tint: rgba(96, 165, 250, .18);
-    --identity-doubao: #60a5fa;
-    --identity-doubao-border: rgba(96, 165, 250, .42);
     --identity-antigravity-tint: rgba(251, 191, 36, .18);
     --identity-antigravity: #fbbf24;
     --identity-antigravity-border: rgba(251, 191, 36, .42);

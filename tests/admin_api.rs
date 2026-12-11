@@ -144,7 +144,6 @@ fn test_router_with_sessions() -> (axum::Router, Arc<AdminSessions>) {
         client: reqwest::Client::new(),
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
     // Both routers, merged exactly as the server binary does: login/logout live
     // on the console router (the form it serves mints the cookie), while the
@@ -174,7 +173,6 @@ fn test_router() -> axum::Router {
         client: reqwest::Client::new(),
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
     app_for(state)
 }
@@ -202,7 +200,6 @@ fn test_state_with_auth(client_auth: Arc<ClientAuthState>) -> Arc<AdminState> {
         client: reqwest::Client::new(),
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     })
 }
 
@@ -560,7 +557,6 @@ fn console_router() -> axum::Router {
         client: reqwest::Client::new(),
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
     app_for(state)
 }
@@ -913,7 +909,6 @@ async fn the_admin_surface_does_not_advertise_cross_origin_access() {
         client: reqwest::Client::new(),
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
 
     // Built the way the server binary builds it: data plane, then admin merged
@@ -987,7 +982,6 @@ fn build_console_router_for_cors_test() -> axum::Router {
         client: reqwest::Client::new(),
         desktop: false,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
     build_console_router(state)
 }
@@ -1635,7 +1629,6 @@ async fn desktop_boot_mints_a_session_for_loopback_on_a_desktop_build() {
         client: reqwest::Client::new(),
         desktop: true,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
     let app = app_for(state);
 
@@ -1693,7 +1686,6 @@ async fn desktop_boot_refuses_non_loopback_peers() {
         client: reqwest::Client::new(),
         desktop: true,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
 
     let req = Request::builder()
@@ -1735,7 +1727,6 @@ fn desktop_state() -> Arc<AdminState> {
         client: reqwest::Client::new(),
         desktop: true,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     })
 }
 
@@ -1926,7 +1917,6 @@ async fn the_desktop_console_works_without_a_configured_token() {
         client: reqwest::Client::new(),
         desktop: true,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
     let app = app_for(state);
 
@@ -2071,7 +2061,6 @@ async fn the_reported_port_follows_the_live_listener() {
         client: reqwest::Client::new(),
         desktop: true,
         growth_progress: Arc::new(std::sync::Mutex::new(Vec::new())),
-        doubao_qr: std::sync::Arc::new(Default::default()),
     });
     let app = app_for(state);
 

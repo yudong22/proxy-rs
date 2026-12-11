@@ -18,7 +18,6 @@ pub fn discover(channel: &str, auth_dir: Option<&str>) -> Result<Value> {
         .ok_or_else(|| anyhow!("未知渠道: {channel}"))?;
     let result = match id {
         ChannelId::Workbuddy => channels::workbuddy::discover(auth_dir),
-        ChannelId::Doubao => channels::doubao::discover(),
     };
     Ok(serde_json::to_value(result)?)
 }
@@ -46,7 +45,6 @@ pub fn import(channel: &str, preview_token: &str, paths: &[String]) -> Result<Va
     }
     let result = match id {
         ChannelId::Workbuddy => channels::workbuddy::import(&resolved),
-        ChannelId::Doubao => channels::doubao::import(&resolved),
     };
     Ok(result)
 }
@@ -68,21 +66,6 @@ pub fn accounts(channel: &str) -> Result<Value> {
             })).collect();
             Ok(json!({ "accounts": rows }))
         }
-        ChannelId::Doubao => {
-            let creds = channels::load_doubao_credentials();
-            let rows: Vec<Value> = creds.iter().map(|c| json!({
-                "id": c.id,
-                "nickname": c.nickname,
-                "uid": channels::mask_uid(&c.uid),
-                "enabled": c.enabled,
-                "state": if c.enabled { "ok" } else { "disabled" },
-                "last_error": c.last_error,
-                "quota_remaining": c.quota_remaining,
-                "quota_total": c.quota_total,
-                "last_checkin_date": c.last_checkin_date,
-            })).collect();
-            Ok(json!({ "accounts": rows }))
-        }
     }
 }
 
@@ -100,15 +83,6 @@ pub fn toggle(channel: &str, id: &str, enabled: bool) -> Result<Value> {
             if enabled { c.cooldown_until_ms = None; c.last_error.clear(); }
             workbuddy_auth::save_credentials(&items)?;
         }
-        ChannelId::Doubao => {
-            let mut items = channels::load_doubao_credentials();
-            let Some(c) = items.iter_mut().find(|c| c.id == id) else {
-                bail!("账号不存在: {id}");
-            };
-            c.enabled = enabled;
-            if enabled { c.cooldown_until_ms = None; c.last_error.clear(); }
-            channels::save_doubao_credentials(&items)?;
-        }
     }
     Ok(json!({ "ok": true }))
 }
@@ -125,18 +99,14 @@ pub fn delete(channel: &str, id: &str) -> Result<Value> {
             if items.len() == before { bail!("账号不存在: {id}"); }
             workbuddy_auth::save_credentials(&items)?;
         }
-        ChannelId::Doubao => {
-            if !channels::delete_doubao(id)? { bail!("账号不存在: {id}"); }
-        }
     }
     Ok(json!({ "ok": true }))
 }
 
 /// Test an account against its upstream with a minimal request.
 ///
-/// Note: WorkBuddy accounts reuse the gateway's existing chat path; Doubao
-/// accounts make a direct minimal request to the vendor endpoint with the
-/// stored msToken + cookies. Both report only status/text, never tokens.
+/// Note: WorkBuddy accounts reuse the gateway's existing chat path and report
+/// only status/text, never tokens.
 pub async fn test(channel: &str, id: &str, model: Option<&str>, prompt: Option<&str>) -> Result<Value> {
     let channel_id = ChannelId::parse(channel)
         .ok_or_else(|| anyhow!("未知渠道: {channel}"))?;
@@ -152,25 +122,6 @@ pub async fn test(channel: &str, id: &str, model: Option<&str>, prompt: Option<&
                 .bearer_auth(cred.bearer())
                 .json(&json!({
                     "model": model.unwrap_or("auto"),
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": false,
-                }))
-                .send().await
-                .map_err(|e| anyhow!("请求失败: {e}"))?;
-            let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            Ok(json!({ "ok": status < 400, "status": status, "message": truncate_text(&text, 300) }))
-        }
-        ChannelId::Doubao => {
-            let cred = channels::find_doubao(id)
-                .ok_or_else(|| anyhow!("账号不存在: {id}"))?;
-            let resp = reqwest::Client::new()
-                .post("https://api-normal.doubao.com/chat/completion")
-                .bearer_auth(cred.bearer())
-                .header("cookie", cred.cookie_header())
-                .header("user-agent", channels::doubao::DOUBAO_WORK_USER_AGENT)
-                .json(&json!({
-                    "model": model.unwrap_or("Doubao-Seed-2.1-Turbo"),
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": false,
                 }))
@@ -241,37 +192,6 @@ async fn probe_workbuddy() -> Result<Value> {
     }))
 }
 
-/// Built-in fallback list of Doubao Work chat models, mirroring the live
-/// `action_bar_v3/brief_list` menu (verified 2026-12). Used only when no account
-/// is available or the live call fails — the real ratios come from the menu's
-/// `tag_list`. `points_ratio` is the credit multiplier the client shows.
-fn doubao_models() -> Vec<Value> {
-    let m = |id: &str, name: &str, ratio: Option<f64>, badge: Option<&str>| {
-        let mut o = json!({ "id": id, "name": name });
-        if let Some(r) = ratio { o["points_ratio"] = json!(r); }
-        if let Some(b) = badge { o["free_badge"] = json!(b); }
-        o
-    };
-    vec![
-        m("9", "豆包 2.1 Auto", None, Some("小额免费")),
-        m("person-deepseek-v4-1-flash-261017", "DeepSeek V4.1 Flash", Some(0.01), Some("限时优惠")),
-        m("seed-lite-7b", "豆包 2.1 Lite", Some(0.01), Some("限时优惠")),
-        m("5", "豆包 2.1 Pro", Some(0.65), None),
-        m("person-mimo-v2-6-flash", "MiMo V2.6 Flash", Some(0.03), None),
-        m("person-qwen3-8-flash", "Qwen 3.8 Flash", Some(0.05), None),
-        m("person-mimo-v2-6-pro", "MiMo V2.6 Pro", Some(0.07), None),
-        m("person-glm-5-3-flash-261111", "GLM 5.3 Flash", Some(0.08), None),
-        m("person-deepseek-v4-pro-ga-260813", "DeepSeek V4 Pro", Some(0.46), None),
-        m("person-qwen4-max", "Qwen 4 Max", Some(0.47), Some("新上线")),
-        m("person-qwen3-8-max", "Qwen 3.8 Max", Some(0.74), None),
-        m("person-glm-5-3-261111", "GLM 5.3", Some(0.80), None),
-        m("person-glm-5-4", "GLM 5.4", Some(0.80), Some("新上线")),
-        m("person-kimi-k3-1-pro-261111", "Kimi K3.1 Pro", Some(0.95), None),
-        m("person-kimi-k3-1-pro-highspeed-261111", "Kimi K3.1 Pro 高速", Some(1.44), None),
-        m("person-kimi-k3-261111", "Kimi K3", Some(1.48), None),
-    ]
-}
-
 /// Fetch the model list for one channel (the channel picker drives this, so
 /// switching provider in 渠道账号管理 fetches *that* provider's models).
 pub async fn fetch_models(channel: &str) -> Result<Value> {
@@ -286,88 +206,14 @@ pub async fn fetch_models(channel: &str) -> Result<Value> {
                 .map_err(|e| anyhow!("拉取模型失败: {e}"))?;
             Ok(json!({ "models": models }))
         }
-        // Doubao has no OpenAI `/models`; read its live model menu through a
-        // usable account. Fall back to the curated list when no account is
-        // available or the interface changes, so the picker is never empty.
-        ChannelId::Doubao => {
-            let live = match channels::first_usable() {
-                Some(cred) => crate::channels::doubao_chat::fetch_models(&cred)
-                    .await
-                    .ok()
-                    .filter(|m| !m.is_empty()),
-                None => None,
-            };
-            let from_live = live.is_some();
-            let mut models = live.unwrap_or_else(doubao_models);
-            // Present every Doubao model under a `doubao/` prefix. The gateway
-            // routes on that prefix (forward.rs), so these ids work side-by-side
-            // with WorkBuddy models in the same client; the DSH/Codex writers
-            // and the copy button all use the id as-is.
-            for m in &mut models {
-                if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                    if !id.starts_with("doubao/") {
-                        m["id"] = json!(format!("doubao/{id}"));
-                    }
-                }
-            }
-            Ok(json!({ "models": models, "source": if from_live { "live" } else { "builtin" } }))
-        }
-    }
-}
-
-/// Doubao's models as `GuiModel`s with `doubao/`-prefixed ids, for the DSH/Codex
-/// catalog writers so they offer Doubao models alongside WorkBuddy. Empty when
-/// there is no usable Doubao account (nothing to write).
-pub async fn doubao_gui_models() -> Vec<crate::providers::GuiModel> {
-    if channels::first_usable().is_none() {
-        return Vec::new();
-    }
-    match fetch_models("doubao").await {
-        Ok(v) => v
-            .get("models")
-            .and_then(|m| serde_json::from_value::<Vec<crate::providers::GuiModel>>(m.clone()).ok())
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
     }
 }
 
 /// Test the *channel's* upstream connectivity (not a single account) with a
-/// minimal live request. WorkBuddy reuses the gateway probe; Doubao sends one
-/// short chat through its first usable credential.
+/// minimal live request. WorkBuddy reuses the gateway probe.
 pub async fn test_connection(channel: &str) -> Result<Value> {
     let id = ChannelId::parse(channel).ok_or_else(|| anyhow!("未知渠道: {channel}"))?;
-    let started = std::time::Instant::now();
     match id {
         ChannelId::Workbuddy => probe_workbuddy().await,
-        ChannelId::Doubao => {
-            let Some(cred) = channels::first_usable() else {
-                return Ok(json!({
-                    "ok": false,
-                    "detail": "豆包账号池中没有可用账号（请先导入或扫码登录）",
-                    "latency_ms": started.elapsed().as_millis() as u64,
-                }));
-            };
-            match crate::channels::batch::probe_doubao_cred(&cred).await {
-                Ok(text) => {
-                    let ms = started.elapsed().as_millis() as u64;
-                    Ok(json!({
-                        "ok": true,
-                        "detail": format!("豆包上游响应正常 · {} · {} ms", truncate_text(text.trim(), 40), ms),
-                        "latency_ms": ms,
-                        "account": cred.nickname,
-                    }))
-                }
-                Err(e) => {
-                    let ms = started.elapsed().as_millis() as u64;
-                    Ok(json!({
-                        "ok": false,
-                        "detail": format!("{} · {} ms", e, ms),
-                        "latency_ms": ms,
-                    }))
-                }
-            }
-        }
     }
 }
-
-
